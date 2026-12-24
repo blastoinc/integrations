@@ -1,7 +1,7 @@
 name = "blasto-integrations"
 main = "src/worker.mjs"
 compatibility_date = "2026-12-01"
-# The Worker sends redirect: "error" so the intake token never follows a redirect.
+# The Worker sends redirect: "error" so a Bearer token never follows a redirect.
 compatibility_flags = ["fetch_redirect_error"]
 
 [[rules]]
@@ -10,5 +10,7 @@ globs = ["**/*.wasm"]
 fallthrough = false
 
 # Keep every value out of this file. Set each one with: npx wrangler secret put NAME
-# BLASTO_CORE_URL, BLASTO_INTAKE_TOKEN, GITHUB_WEBHOOK_SECRET, SLACK_SIGNING_SECRET,
+# Standalone: BLASTO_RECEIVER_URL takes precedence. BLASTO_RECEIVER_TOKEN is optional.
+# Core: leave BLASTO_RECEIVER_URL unset and set BLASTO_CORE_URL and BLASTO_INTAKE_TOKEN.
+# Sender secrets: GITHUB_WEBHOOK_SECRET, SLACK_SIGNING_SECRET,
 # PAGERDUTY_WEBHOOK_SECRET, SENTRY_CLIENT_SECRET, LINEAR_WEBHOOK_SECRET, GENERIC_WEBHOOK_SECRET

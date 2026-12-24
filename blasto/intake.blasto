@@ -1,7 +1,7 @@
 import { Texts, clip, shortKey } from "./text.blasto";
 
 /// What the host does next. The action is respond or forward.
-/// A forward sends payload to target_path and answers with status and response when Core accepts it.
+/// A forward sends payload to target_path and answers with status and response when the receiver accepts it.
 export interface Decision {
     action: string;
     status: u32;
@@ -9,11 +9,14 @@ export interface Decision {
     response: string;
     target_path: string;
     payload: string;
+    target_url: string;
+    mode: string;
+    authorize: boolean;
 }
 
-/// Answer the webhook sender without calling Blasto Core.
+/// Answer the webhook sender without calling the receiver.
 export function respond(status: u32, response: string): Decision {
-    return { action: "respond", status: status, allow: "", response: response, target_path: "", payload: "" };
+    return { action: "respond", status: status, allow: "", response: response, target_url: "", mode: "", authorize: false, target_path: "", payload: "" };
 }
 
 export function reject(status: u32, error: string): Decision {
@@ -25,7 +28,7 @@ export function ignore(reason: string): Decision {
     return respond(200, `{"ok":true,"forwarded":false,"reason":${JSON.stringify(reason)}}`);
 }
 
-/// Name the Blasto Core endpoint for a kind of report. Empty text means the kind is unknown.
+/// Name the intake endpoint for a kind of report. Empty text means the kind is unknown.
 export function targetPath(kind: string): string {
     const endpoint = match (kind) {
         "alert" => "POST /api/intake/alerts",
@@ -103,7 +106,7 @@ export function submitWith(kind: string, report: Map<string, string>, response: 
     }
     complete.set("summary", title);
     complete.set("severity_hint", report.get("severity") ?? "");
-    return { action: "forward", status: 200, allow: "", response: response, target_path: target, payload: payloadFor(kind, complete) };
+    return { action: "forward", status: 200, allow: "", response: response, target_url: "", mode: "", authorize: false, target_path: target, payload: payloadFor(kind, complete) };
 }
 
 export function submit(kind: string, report: Map<string, string>): Decision {

@@ -3,8 +3,8 @@
   "kind": "service",
   "service": "integrations",
   "repo": "blastoinc/integrations",
-  "revision": 1,
-  "purpose": "Turn webhooks from GitHub, Slack, PagerDuty, Sentry, Linear and generic senders into Blasto Core intake requests.",
+  "revision": 2,
+  "purpose": "Turn webhooks from GitHub, Slack, PagerDuty, Sentry, Linear and generic senders into normalized intake requests for Blasto Core or a standalone receiver.",
   "runtime": [
     "Blasto 0.7.0 (.blasto compiled to WASI)",
     "Cloudflare Workers (WASI and HTTP host only)",
@@ -58,7 +58,7 @@
     {
       "id": "no-builds",
       "severity": "must",
-      "rule": "Never request an automatic build or pull request. Blasto Core decides what happens after intake."
+      "rule": "Never request an automatic build or pull request. The receiver decides what happens after intake."
     },
     {
       "id": "github",
@@ -96,9 +96,14 @@
       "rule": "Refuse bodies over 512 KiB with 413. Cut long fields before sending."
     },
     {
+      "id": "destination",
+      "severity": "must",
+      "rule": "Blasto selects standalone mode whenever BLASTO_RECEIVER_URL is non-empty, even with Core configured. Require an HTTP or HTTPS base URL without credentials, query or fragment. An invalid receiver returns 503 intake_not_configured without fallback. Otherwise, when the receiver URL is absent or empty, require both BLASTO_CORE_URL and BLASTO_INTAKE_TOKEN or return 503 intake_not_configured. Strip trailing slashes and append the same intake path in both modes. Use the same v1 JSON fields."
+    },
+    {
       "id": "transport",
       "severity": "must",
-      "rule": "Send application/json with Bearer authorization and X-Blasto-Source set to blasto-integrations. Time out after 10 seconds by default. Reject redirects and non-2xx responses. Keep secrets, payloads and remote errors out of responses and logs."
+      "rule": "Only the host handles tokens. Send Bearer authorization with BLASTO_INTAKE_TOKEN in Core mode. In standalone mode use BLASTO_RECEIVER_TOKEN when non-empty and omit Authorization otherwise. Send application/json with X-Blasto-Source set to blasto-integrations. Time out after 10 seconds by default. Reject redirects and non-2xx responses. Keep secrets, payloads and remote errors out of responses and logs."
     }
   ],
   "provides": [

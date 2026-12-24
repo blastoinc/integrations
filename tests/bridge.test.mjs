@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { after, before, test } from "node:test";
+import { after, before, describe, test } from "node:test";
 import { handleRequest, maxBodyBytes, runProgram } from "../src/bridge.mjs";
 import { startServer } from "../src/server.mjs";
 
@@ -13,7 +13,7 @@ const core = { BLASTO_CORE_URL: "https://core.example.test/", BLASTO_INTAKE_TOKE
 const hmac = (secret, text) => createHmac("sha256", secret).update(text).digest("hex");
 const alert = JSON.stringify({ title: "Disk full é😀", severity: "critical", service: "db" });
 
-// Send one request through the bridge and record what would reach Blasto Core.
+// Send one request through the bridge and record what would reach the receiver.
 async function send(path, { body, headers = {}, env = {}, method = "POST", answer = () => new Response(null, { status: 202 }) } = {}) {
   const calls = [];
   const logs = [];
@@ -108,6 +108,42 @@ test("a webhook without a secret is refused unless unsigned requests are allowed
   assert.equal(JSON.parse(calls[0].options.body).title, "Disk full é😀");
 });
 
+test("standalone takes precedence and sends the same JSON with only its own optional token", async () => {
+  for (const [type, path, token] of [
+    ["alert", "alerts", undefined],
+    ["bug", "bugs", ""],
+    ["feature_request", "feature-requests", "receiver-token"],
+  ]) {
+    const body = JSON.stringify({ type, title: "Example", private: "drop" });
+    const fallback = await send("/webhooks/generic", { body, env: { ...open, BLASTO_RECEIVER_URL: "", BLASTO_RECEIVER_TOKEN: "unused" } });
+    assert.equal(fallback.calls[0].url, "https://core.example.test/api/intake/" + path);
+    assert.equal(fallback.calls[0].options.headers.Authorization, "Bearer test-token");
+    const env = { ...open, BLASTO_RECEIVER_URL: "https://receiver.test/hooks///", BLASTO_RECEIVER_TOKEN: token };
+    const { status, json, calls, logs } = await send("/webhooks/generic", { body, env });
+    assert.equal(status, 200);
+    assert.deepEqual(json, fallback.json);
+    assert.deepEqual(logs, []);
+    assert.equal(calls.length, 1);
+    const [{ url, options }] = calls;
+    assert.equal(url, "https://receiver.test/hooks/api/intake/" + path);
+    assert.equal(options.body, fallback.calls[0].options.body);
+    assert.equal(options.redirect, "error");
+    assert.deepEqual(options.headers, {
+      "Content-Type": "application/json",
+      "X-Blasto-Source": "blasto-integrations",
+      ...(token && { Authorization: "Bearer receiver-token" }),
+    });
+  }
+});
+
+test("invalid standalone settings never fall back to Core or expose configuration", async () => {
+  for (const url of [" ", "ftp://host", "https://user:pass@host", "https://host/?key=value", "https://host/#part", "http://host:bad"]) {
+    const env = { ...open, BLASTO_RECEIVER_URL: url, BLASTO_RECEIVER_TOKEN: "dummy" };
+    const { status, json, calls, logs } = await send("/webhooks/generic", { body: alert, env });
+    assert.deepEqual([status, json, calls, logs], [503, { ok: false, error: "intake_not_configured" }, [], []]);
+  }
+});
+
 test("missing or unusable Core settings return 503 without sending anything", async () => {
   for (const env of [{ BLASTO_CORE_URL: "" }, { BLASTO_INTAKE_TOKEN: " " }, { BLASTO_CORE_URL: "ftp://core.example.test" }, { BLASTO_CORE_URL: "https://user:pass@core.example.test" }]) {
     const { status, json, calls } = await send("/webhooks/generic", { body: alert, env: { ...open, ...env } });
@@ -153,57 +189,72 @@ test("a program failure is reported without its output", async () => {
   assert.throws(() => runProgram(program, ["blasto-integrations"], new Uint8Array()), { message: "The Blasto program stopped." });
 });
 
-let server;
-let origin;
-let upstream;
-const received = [];
-before(async () => {
-  const { createServer } = await import("node:http");
-  upstream = createServer(async (incoming, outgoing) => {
-    let body = "";
-    for await (const chunk of incoming) body += chunk;
-    received.push({ url: incoming.url, headers: incoming.headers, body });
-    outgoing.writeHead(incoming.url.startsWith("/moved") ? 302 : 202, { location: "/api/intake/alerts" }).end();
+describe("HTTP server", () => {
+  let server;
+  let origin;
+  let upstream;
+  const received = [];
+  before(async () => {
+    const { createServer } = await import("node:http");
+    upstream = createServer(async (incoming, outgoing) => {
+      let body = "";
+      for await (const chunk of incoming) body += chunk;
+      received.push({ url: incoming.url, headers: incoming.headers, body });
+      outgoing.writeHead(incoming.url.startsWith("/moved") ? 302 : 202, { location: "/api/intake/alerts" }).end();
+    });
+    await new Promise((resolve, reject) => upstream.once("error", reject).listen(0, "127.0.0.1", resolve));
+    const env = { ...open, BLASTO_CORE_URL: `http://127.0.0.1:${upstream.address().port}`, BLASTO_INTAKE_TOKEN: "test-token" };
+    server = await startServer({ env, port: 0, host: "127.0.0.1", log() {} });
+    origin = `http://127.0.0.1:${server.address().port}`;
   });
-  await new Promise(resolve => upstream.listen(0, "127.0.0.1", resolve));
-  const env = { ...open, BLASTO_CORE_URL: `http://127.0.0.1:${upstream.address().port}`, BLASTO_INTAKE_TOKEN: "test-token" };
-  server = await startServer({ env, port: 0, host: "127.0.0.1", log() {} });
-  origin = `http://127.0.0.1:${server.address().port}`;
-});
-after(() => {
-  for (const each of [server, upstream]) {
-    each.closeAllConnections();
-    each.close();
-  }
-});
-
-test("the Node server exposes the same endpoints and forwards over HTTP", async () => {
-  assert.deepEqual(await (await fetch(origin + "/health")).json(), { ok: true, service: "blasto-integrations" });
-  assert.equal((await fetch(origin + "/nope")).status, 404);
-  const response = await fetch(origin + "/webhooks/generic", { method: "POST", body: alert });
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { ok: true, forwarded: true, target: "/api/intake/alerts" });
-  assert.equal(received.length, 1);
-  assert.equal(received[0].url, "/api/intake/alerts");
-  assert.equal(received[0].headers.authorization, "Bearer test-token");
-  assert.equal(JSON.parse(received[0].body).severity, "critical");
-});
-
-test("the Node server refuses a large upload and an invalid address and keeps running", async () => {
-  const large = await fetch(origin + "/webhooks/generic", { method: "POST", body: "x".repeat(maxBodyBytes + 1) });
-  assert.equal(large.status, 413);
-  await large.body.cancel();
-  const status = await new Promise((resolve, reject) => {
-    httpRequest(origin, { path: "http://[", method: "GET" }, response => resolve(response.resume().statusCode)).on("error", reject).end();
+  after(() => {
+    for (const each of [server, upstream]) {
+      if (!each) continue;
+      each.closeAllConnections();
+      each.close();
+    }
   });
-  assert.equal(status, 404);
-  assert.equal((await fetch(origin + "/health")).status, 200);
-});
 
-test("a redirect from Core is never followed", async () => {
-  const count = received.length;
-  const env = { ...open, BLASTO_CORE_URL: `http://127.0.0.1:${upstream.address().port}/moved`, BLASTO_INTAKE_TOKEN: "test-token" };
-  const response = await handleRequest(new Request("http://localhost/webhooks/generic", { method: "POST", body: alert }), env, program, { log() {} });
-  assert.equal(response.status, 502);
-  assert.equal(received.length, count + 1);
+  test("the Node server exposes the same endpoints and forwards over HTTP", async () => {
+    assert.deepEqual(await (await fetch(origin + "/health")).json(), { ok: true, service: "blasto-integrations" });
+    assert.equal((await fetch(origin + "/nope")).status, 404);
+    const response = await fetch(origin + "/webhooks/generic", { method: "POST", body: alert });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true, forwarded: true, target: "/api/intake/alerts" });
+    assert.equal(received.length, 1);
+    assert.equal(received[0].url, "/api/intake/alerts");
+    assert.equal(received[0].headers.authorization, "Bearer test-token");
+    assert.equal(JSON.parse(received[0].body).severity, "critical");
+  });
+
+  test("the Node server refuses a large upload and an invalid address and keeps running", async () => {
+    const large = await fetch(origin + "/webhooks/generic", { method: "POST", body: "x".repeat(maxBodyBytes + 1) });
+    assert.equal(large.status, 413);
+    await large.body.cancel();
+    const status = await new Promise((resolve, reject) => {
+      httpRequest(origin, { path: "http://[", method: "GET" }, response => resolve(response.resume().statusCode)).on("error", reject).end();
+    });
+    assert.equal(status, 404);
+    assert.equal((await fetch(origin + "/health")).status, 200);
+  });
+
+  test("a redirect from Core is never followed", async () => {
+    const count = received.length;
+    const env = { ...open, BLASTO_CORE_URL: `http://127.0.0.1:${upstream.address().port}/moved`, BLASTO_INTAKE_TOKEN: "test-token" };
+    const response = await handleRequest(new Request("http://localhost/webhooks/generic", { method: "POST", body: alert }), env, program, { log() {} });
+    assert.equal(response.status, 502);
+    assert.equal(received.length, count + 1);
+  });
+
+  test("the Docker/Node server forwards to a standalone receiver without Core settings", async t => {
+    const env = { ...open, BLASTO_RECEIVER_URL: `http://127.0.0.1:${upstream.address().port}/hooks/` };
+    const standalone = await startServer({ env, port: 0, host: "127.0.0.1", log() {} });
+    t.after(() => standalone.close());
+    const response = await fetch(`http://127.0.0.1:${standalone.address().port}/webhooks/generic`, { method: "POST", body: alert });
+    assert.equal(response.status, 200);
+    const last = received.at(-1);
+    assert.equal(last.url, "/hooks/api/intake/alerts");
+    assert.equal(last.headers.authorization, undefined);
+    assert.equal(JSON.parse(last.body).severity, "critical");
+  });
 });

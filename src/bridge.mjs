@@ -170,22 +170,16 @@ export function runProgram(module, args, input) {
   return new TextDecoder().decode(concat(output));
 }
 
-// Send the payload to Blasto Core. Errors carry a short code and no remote details.
-async function forward(decision, env, fetchImpl) {
-  const base = setting(env, "BLASTO_CORE_URL").replace(/\/+$/, "");
-  const token = setting(env, "BLASTO_INTAKE_TOKEN");
-  if (!base || !token) return "intake_not_configured";
-  if (!/^https?:\/\/[^/?#@]+(\/[^?#]*)?$/i.test(base)) return "intake_not_configured";
+// Send the payload to the selected receiver. Errors carry a short code and no remote details.
+async function forward(decision, env, tokens, fetchImpl) {
+  const headers = { "Content-Type": "application/json", "X-Blasto-Source": "blasto-integrations" };
+  if (decision.authorize) headers.Authorization = "Bearer " + tokens[decision.mode];
   const limit = Number(setting(env, "BLASTO_INTAKE_TIMEOUT_MS")) || 10_000;
   const signal = AbortSignal.timeout(Math.min(Math.max(limit, 100), 60_000));
   try {
-    const response = await fetchImpl(base + decision.target_path, {
+    const response = await fetchImpl(decision.target_url, {
       method: "POST",
-      headers: {
-        "Authorization": "Bearer " + token,
-        "Content-Type": "application/json",
-        "X-Blasto-Source": "blasto-integrations",
-      },
+      headers,
       body: decision.payload,
       redirect: "error",
       signal,
@@ -212,6 +206,10 @@ export async function handleRequest(request, env, module, { fetchImpl = fetch, l
     return fail(503, "webhook_secret_not_configured");
   }
 
+  const tokens = {
+    standalone: setting(env, "BLASTO_RECEIVER_TOKEN"),
+    core: setting(env, "BLASTO_INTAKE_TOKEN"),
+  };
   let decision;
   try {
     new TextDecoder("utf-8", { fatal: true }).decode(body);
@@ -220,17 +218,24 @@ export async function handleRequest(request, env, module, { fetchImpl = fetch, l
   }
   try {
     const headers = programHeaders.filter(name => request.headers.has(name)).map(name => `${name}: ${request.headers.get(name)}`);
-    decision = JSON.parse(runProgram(module, ["blasto-integrations", method, pathname, headers.join("\n")], body));
+    const metadata = JSON.stringify({
+      headers: headers.join("\n"),
+      receiverUrl: String(env.BLASTO_RECEIVER_URL ?? ""),
+      receiverHasToken: Boolean(tokens.standalone),
+      coreUrl: setting(env, "BLASTO_CORE_URL"),
+      coreHasToken: Boolean(tokens.core),
+    });
+    decision = JSON.parse(runProgram(module, ["blasto-integrations", method, pathname, metadata], body));
   } catch {
     log("adapter_failed");
     return fail(500, "adapter_failed");
   }
   if (decision.action === "forward") {
     // Only a checked sender may use the intake token.
-    const problem = sender ? await forward(decision, env, fetchImpl) : "adapter_failed";
+    const problem = sender ? await forward(decision, env, tokens, fetchImpl) : "adapter_failed";
     if (problem) {
       log(problem);
-      return fail(problem === "intake_not_configured" ? 503 : problem === "intake_timeout" ? 504 : 502, problem);
+      return fail(problem === "intake_timeout" ? 504 : 502, problem);
     }
   }
   return reply(decision.status, decision.response, decision.allow);

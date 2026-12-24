@@ -1,0 +1,139 @@
+import { Decision, reject } from "./intake.blasto";
+import { after, before } from "./text.blasto";
+
+export interface Metadata {
+    headers: string;
+    receiverUrl: string;
+    receiverHasToken: boolean;
+    coreUrl: string;
+    coreHasToken: boolean;
+}
+
+export function digits(text: string): boolean {
+    for (const code of Bytes.fromString(text)) {
+        if (code < 48 || code > 57) {
+            return false;
+        }
+    }
+    return text !== "";
+}
+
+export function decimal(text: string, limit: u32): boolean {
+    if (const value = u32(text)) {
+        return digits(text) && value <= limit;
+    } else {
+        return false;
+    }
+}
+
+export function ipv4(host: string): boolean {
+    const parts = host.split(".");
+    return parts.length === 4 && parts.every(part => decimal(part, 255) && (part === "0" || !part.startsWith("0")));
+}
+
+export function ipv6(host: string): boolean {
+    if (host.length > 45 || host.includes(":::") || after(host, "::").includes("::")) {
+        return false;
+    }
+    if ((host.startsWith(":") && !host.startsWith("::")) || (host.endsWith(":") && !host.endsWith("::"))) {
+        return false;
+    }
+    let groups: u32 = 0;
+    let embedded = false;
+    for (const part of host.toLowerCase().split(":")) {
+        if (embedded) {
+            return false;
+        }
+        if (part === "") {
+            continue;
+        }
+        if (part.includes(".") && ipv4(part)) {
+            embedded = true;
+            groups = groups + 2;
+            continue;
+        }
+        if (part.length > 4) {
+            return false;
+        }
+        for (const code of Bytes.fromString(part)) {
+            if (!(code >= 48 && code <= 57) && !(code >= 97 && code <= 102)) {
+                return false;
+            }
+        }
+        groups++;
+    }
+    return host.includes("::") ? groups < 8 : groups === 8;
+}
+
+export function validAuthority(authority: string): boolean {
+    if (authority.startsWith("[")) {
+        const suffix = after(authority, "]");
+        return authority.includes("]") && ipv6(before(authority.stripPrefix("["), "]"))
+            && (suffix === "" || (suffix.startsWith(":") && decimal(suffix.stripPrefix(":"), 65535)));
+    }
+    if (authority.includes(":") && !decimal(after(authority, ":"), 65535)) {
+        return false;
+    }
+    const host = before(authority, ":").stripSuffix(".").toLowerCase();
+    if (host === "" || host.length > 253) {
+        return false;
+    }
+    const labels = host.split(".");
+    if (digits(labels.at(-1) ?? "")) {
+        return ipv4(host);
+    }
+    for (const label of labels) {
+        if (label === "" || label.length > 63 || label.startsWith("-") || label.endsWith("-")) {
+            return false;
+        }
+        for (const code of Bytes.fromString(label)) {
+            if (!(code >= 48 && code <= 57) && !(code >= 97 && code <= 122) && code !== 45 && code !== 95 && code < 128) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// Keep Core's existing base URL checks. Standalone also checks host syntax and port range.
+export function validBase(base: string, standalone: boolean): boolean {
+    const scheme = before(base, "://").toLowerCase();
+    const authority = before(after(base, "://"), "/");
+    if (!["http", "https"].includes(scheme) || authority === "" || authority.includes("@") || base.includes("?") || base.includes("#")) {
+        return false;
+    }
+    if (!standalone) {
+        return true;
+    }
+    let escape: u32 = 0;
+    for (const code of Bytes.fromString(base)) {
+        if (escape > 0) {
+            if (!((code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102))) {
+                return false;
+            }
+            escape--;
+        } else if (code === 37) {
+            escape = 2;
+        } else if (code <= 32 || code === 127 || code === 92) {
+            return false;
+        }
+    }
+    return escape === 0 && validAuthority(authority);
+}
+
+export function resolve(decision: Decision, config: Metadata): Decision {
+    if (decision.action !== "forward") {
+        return decision;
+    }
+    const standalone = config.receiverUrl !== "";
+    let base = standalone ? config.receiverUrl : config.coreUrl;
+    while (base.endsWith("/")) {
+        base = base.stripSuffix("/");
+    }
+    if ((!standalone && !config.coreHasToken) || !validBase(base, standalone)) {
+        return reject(503, "intake_not_configured");
+    }
+    return { action: decision.action, status: decision.status, allow: decision.allow, response: decision.response,
+        target_path: decision.target_path, payload: decision.payload, target_url: base + decision.target_path,
+        mode: standalone ? "standalone" : "core", authorize: standalone ? config.receiverHasToken : config.coreHasToken };
+}

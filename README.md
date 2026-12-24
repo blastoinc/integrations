@@ -1,6 +1,6 @@
 # Blasto Integrations
 
-Send webhooks from GitHub, Slack, PagerDuty, Sentry, Linear or your own tools to Blasto Core. Each one becomes an alert, a bug report or a feature request with a consistent severity and deduplication key.
+Send webhooks from GitHub, Slack, PagerDuty, Sentry, Linear or your own tools to your own HTTP receiver or Blasto Core. Each one becomes an alert, a bug report or a feature request with a consistent severity and deduplication key.
 
 The adapters are written in the [Blasto programming language](https://github.com/blastoinc/blasto) and compiled to WebAssembly. Run them on Cloudflare Workers or in Docker.
 
@@ -16,14 +16,22 @@ The adapters are written in the [Blasto programming language](https://github.com
 | `POST /webhooks/generic` | Any JSON alert or report | Alerts, bugs or feature requests |
 | `GET /health` | Nothing | Returns `{"ok":true,"service":"blasto-integrations"}` |
 
-Reports go to `/api/intake/alerts`, `/api/intake/bugs` and `/api/intake/feature-requests` on your Blasto Core. Your Core version must support the endpoints you use.
+## Choose a destination
+
+**Standalone mode takes precedence.** Set `BLASTO_RECEIVER_URL` to a non-empty HTTP or HTTPS base URL without credentials, query or fragment. Even if Core is configured, an invalid receiver URL returns `503 intake_not_configured` without contacting Core. Set `BLASTO_RECEIVER_TOKEN` to send `Authorization: Bearer <token>`. Leave it empty or unset to omit the header. The Core token is never sent to a standalone receiver.
+
+**Blasto Core mode** applies when `BLASTO_RECEIVER_URL` is empty or unset. Set both `BLASTO_CORE_URL` and `BLASTO_INTAKE_TOKEN`.
+
+Both modes POST the same normalized JSON to `/api/intake/alerts`, `/api/intake/bugs` and `/api/intake/feature-requests`. The bridge strips trailing slashes from the base and preserves path prefixes. For example, an alert with base `https://receiver.example.com/hooks/` goes to `https://receiver.example.com/hooks/api/intake/alerts`. Return a 2xx status to accept a report. Redirects are rejected.
 
 ## Settings
 
 | Variable | Purpose |
 | --- | --- |
-| `BLASTO_CORE_URL` | Address of your Blasto Core, such as `https://core.example.com`. Required. |
-| `BLASTO_INTAKE_TOKEN` | Token sent to Core as `Authorization: Bearer`. Required. |
+| `BLASTO_RECEIVER_URL` | Base URL for standalone mode. |
+| `BLASTO_RECEIVER_TOKEN` | Optional standalone Bearer token. |
+| `BLASTO_CORE_URL` | Address of your Blasto Core, such as `https://core.example.com`. Required for Core. |
+| `BLASTO_INTAKE_TOKEN` | Token sent to Core as `Authorization: Bearer`. Required for Core. |
 | `GITHUB_WEBHOOK_SECRET` | Secret from the GitHub webhook form. |
 | `SLACK_SIGNING_SECRET` | Signing secret from your Slack app's Basic Information page. |
 | `PAGERDUTY_WEBHOOK_SECRET` | Secret PagerDuty shows when you create a V3 webhook subscription. |
@@ -31,7 +39,7 @@ Reports go to `/api/intake/alerts`, `/api/intake/bugs` and `/api/intake/feature-
 | `LINEAR_WEBHOOK_SECRET` | Signing secret from the Linear webhook page. |
 | `GENERIC_WEBHOOK_SECRET` | A long random value you choose for `/webhooks/generic`. |
 | `ALLOW_UNSIGNED_WEBHOOKS` | Set to `true` to accept webhooks that have no secret configured. Use this only on a private network or for local tests. |
-| `BLASTO_INTAKE_TIMEOUT_MS` | How long to wait for Core. The default is `10000`. |
+| `BLASTO_INTAKE_TIMEOUT_MS` | How long to wait for the receiver. The default is `10000`. |
 | `PORT` | Docker and Node only. The default is `8787`. |
 
 Set a secret for each sender you use. An endpoint without one answers `503`, because anyone who finds it could otherwise send reports with your token.
@@ -44,16 +52,26 @@ You need Node 22 and a Cloudflare account. The compiled program is in this repos
 git clone https://github.com/blastoinc/integrations.git
 cd integrations
 npx wrangler deploy
-npx wrangler secret put BLASTO_CORE_URL
-npx wrangler secret put BLASTO_INTAKE_TOKEN
+npx wrangler secret put BLASTO_RECEIVER_URL
+# Optional for receivers that require authentication
+npx wrangler secret put BLASTO_RECEIVER_TOKEN
 npx wrangler secret put GITHUB_WEBHOOK_SECRET
 ```
 
-Add the secrets for your other senders the same way. Keep the `fetch_redirect_error` flag in `wrangler.toml`. Without it, requests to Core fail.
+Enter the standalone base URL at the first secret prompt. For Core, skip both receiver commands and run `npx wrangler secret put BLASTO_CORE_URL` and `npx wrangler secret put BLASTO_INTAKE_TOKEN`.
 
-## Run with Docker
+Add the secrets for your other senders the same way. Keep the `fetch_redirect_error` flag in `wrangler.toml`. Without it, forwarding fails.
 
-Put your settings in a file named `.env`, one `NAME=value` per line, then build and start the image.
+## Run with Docker or Node 22
+
+Create a local `.env` file. This standalone example accepts signed generic webhooks and sends reports without outbound authentication. Replace the example values and keep the file private.
+
+```dotenv
+BLASTO_RECEIVER_URL=https://receiver.example.com/hooks
+GENERIC_WEBHOOK_SECRET=replace-with-a-long-random-secret
+```
+
+Add `BLASTO_RECEIVER_TOKEN` if the destination requires it. For Core, replace the receiver settings with the two Core settings above. Run `node --env-file=.env src/server.mjs` or start Docker with the same file.
 
 ```sh
 docker build -t blasto-integrations .
@@ -83,7 +101,7 @@ Use `/webhooks/slack` as both the Events API request URL and the slash command U
 @Blasto feature request: Dark mode
 ```
 
-Commands named `/bug`, `/feature` and `/alert` do not need the report word. Slack waits three seconds for an answer to a command, so a slow Core can show a timeout even when the report arrives.
+Commands named `/bug`, `/feature` and `/alert` do not need the report word. Slack waits three seconds for an answer to a command, so a slow receiver can show a timeout even when the report arrives.
 
 ### PagerDuty
 
@@ -116,12 +134,12 @@ You can sign the body instead. Send `X-Blasto-Signature-256: sha256=<hex HMAC-SH
 
 | Status | Meaning |
 | --- | --- |
-| `200` | Core accepted the report, or the event did not need one. `forwarded` tells you which. |
+| `200` | The receiver accepted the report, or the event did not need one. `forwarded` tells you which. |
 | `400` | The payload is not valid or has no title. |
 | `401` | The signature is missing or wrong. |
 | `413` | The body is larger than 512 KiB. |
-| `502`, `504` | Core refused the report, could not be reached or took too long. |
-| `503` | A required setting is missing. |
+| `502`, `504` | The receiver refused the report, could not be reached or took too long. |
+| `503` | A required setting is missing or the destination is invalid. |
 
 Severity is always `critical`, `high`, `medium`, `low` or `info`. The [BlastoSpec](spec/integrations.blastospec) lists every field.
 

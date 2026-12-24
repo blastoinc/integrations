@@ -1,0 +1,28 @@
+name: BlastoSpec coverage
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  blastospec-coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check BlastoSpec coverage
+        env:
+          BLASTOSPEC_COVERAGE_CHECK: ${{ vars.BLASTOSPEC_COVERAGE_CHECK }}
+          BLASTOSPEC_REQUIRE_SPEC: ${{ vars.BLASTOSPEC_REQUIRE_SPEC }}
+          BLASTOSPEC_CROSS_REPO: ${{ vars.BLASTOSPEC_CROSS_REPO }}
+          BLASTOSPEC_SCHEDULED_REVIEW: ${{ vars.BLASTOSPEC_SCHEDULED_REVIEW }}
+          BLASTOSPEC_PR_REMINDER: ${{ vars.BLASTOSPEC_PR_REMINDER }}
+        run: python3 scripts/blastospec_coverage.py

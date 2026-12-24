@@ -1,0 +1,290 @@
+{
+  "version": 5,
+  "kind": "service",
+  "service": "integrations",
+  "repo": "blastoinc/integrations",
+  "revision": 1,
+  "purpose": "Turn webhooks from GitHub, Slack, PagerDuty, Sentry, Linear and generic senders into Blasto Core intake requests.",
+  "runtime": [
+    "Blasto 0.7.0 (.blasto compiled to WASI)",
+    "Cloudflare Workers (WASI and HTTP host only)",
+    "Node.js 22 in Docker (WASI and HTTP host only)"
+  ],
+  "compatibility": {
+    "policy": "additive-only",
+    "min_client_api_version": "v1",
+    "supports_unupdated_clients": true,
+    "rules": [
+      "Keep existing webhook paths, payload field names and types stable.",
+      "Keep each dedup_key format stable so repeated events still match."
+    ]
+  },
+  "invariants": [
+    {
+      "id": "blasto-logic",
+      "severity": "must",
+      "rule": "Routing, validation, severity, deduplication keys, target paths and payloads live in blasto/*.blasto and run from generated/blasto/program.wasm. JavaScript only reads HTTP, checks signatures, runs the program and sends its request."
+    },
+    {
+      "id": "single-request",
+      "severity": "must",
+      "rule": "Send at most one intake request per webhook. Ignored events answer 200 with forwarded false and a reason."
+    },
+    {
+      "id": "signatures",
+      "severity": "must",
+      "rule": "Verify the raw body with HMAC-SHA256 before running an adapter. Compare in constant time. Slack requests older than five minutes fail. Without a configured secret, answer 503 unless ALLOW_UNSIGNED_WEBHOOKS is true."
+    },
+    {
+      "id": "severity",
+      "severity": "must",
+      "rule": "Every payload carries severity as critical, high, medium, low or info. Unknown provider words use the default of the adapter."
+    },
+    {
+      "id": "dedup-key",
+      "severity": "must",
+      "rule": "Every payload carries a dedup_key prefixed with its source. An event about the same issue, incident or alert repeats the key. A key over 256 characters keeps its start and ends in a fingerprint of the whole key."
+    },
+    {
+      "id": "allowed-fields",
+      "severity": "must",
+      "rule": "Copy only the declared fields. Never forward Slack tokens, leaked secret values, local variables or sender email fields. Leave empty fields out."
+    },
+    {
+      "id": "untrusted-repository",
+      "severity": "must",
+      "rule": "repo is the repository that sent the event. A repository typed in an issue form is only an attribute."
+    },
+    {
+      "id": "no-builds",
+      "severity": "must",
+      "rule": "Never request an automatic build or pull request. Blasto Core decides what happens after intake."
+    },
+    {
+      "id": "github",
+      "severity": "must",
+      "rule": "Read issues, workflow_run, deployment_status, dependabot_alert, code_scanning_alert and secret_scanning_alert. A bug or feature label, issue type or title prefix chooses the issue endpoint. A label for wontfix, duplicate, invalid or spam blocks it. Failures and security alerts use the alert endpoint."
+    },
+    {
+      "id": "slack",
+      "severity": "must",
+      "rule": "Answer url_verification with its challenge. Send a message or slash command only when it starts with a bug, feature or alert word, or when the command itself names one."
+    },
+    {
+      "id": "pagerduty",
+      "severity": "must",
+      "rule": "Read V3 incident events. Priority wins over urgency. The dedup_key uses incident_key, then the incident ID."
+    },
+    {
+      "id": "sentry",
+      "severity": "must",
+      "rule": "Send issue and error webhooks to bugs. Send issue alert rules and metric alerts to alerts. Keep culprit, level and project, plus up to 40 stack frames, newest first."
+    },
+    {
+      "id": "linear",
+      "severity": "must",
+      "rule": "Read Issue create and update events. Labels choose the endpoint. Without a type label, urgent and high priority issues are bugs and the rest are feature requests. Skip closed issues and updates that leave the title, description, priority and labels alone."
+    },
+    {
+      "id": "generic",
+      "severity": "must",
+      "rule": "An explicit type chooses the endpoint. Otherwise bug or feature fields choose it, and everything else is an alert. Null and empty fields do not count. The source field names the sender and starts the dedup_key. Prometheus Alertmanager and Grafana groups are supported."
+    },
+    {
+      "id": "limits",
+      "severity": "must",
+      "rule": "Refuse bodies over 512 KiB with 413. Cut long fields before sending."
+    },
+    {
+      "id": "transport",
+      "severity": "must",
+      "rule": "Send application/json with Bearer authorization and X-Blasto-Source set to blasto-integrations. Time out after 10 seconds by default. Reject redirects and non-2xx responses. Keep secrets, payloads and remote errors out of responses and logs."
+    }
+  ],
+  "provides": [
+    {
+      "interface": "webhooks",
+      "api_version": "v1",
+      "endpoints": [
+        {
+          "method": "GET",
+          "path": "/health",
+          "purpose": "Return {\"ok\":true,\"service\":\"blasto-integrations\"} without any configuration."
+        },
+        {
+          "method": "POST",
+          "path": "/webhooks/github",
+          "purpose": "GitHub issues, failed workflows and deployments, and security alerts.",
+          "targets": [
+            "POST /api/intake/bugs",
+            "POST /api/intake/feature-requests",
+            "POST /api/intake/alerts"
+          ],
+          "verification": {
+            "secret": "GITHUB_WEBHOOK_SECRET",
+            "header": "X-Hub-Signature-256"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/webhooks/slack",
+          "purpose": "Slack URL verification, Events API messages and slash commands.",
+          "targets": [
+            "POST /api/intake/alerts",
+            "POST /api/intake/bugs",
+            "POST /api/intake/feature-requests"
+          ],
+          "verification": {
+            "secret": "SLACK_SIGNING_SECRET",
+            "header": "X-Slack-Signature"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/webhooks/pagerduty",
+          "purpose": "PagerDuty V3 incident events.",
+          "targets": [
+            "POST /api/intake/alerts"
+          ],
+          "verification": {
+            "secret": "PAGERDUTY_WEBHOOK_SECRET",
+            "header": "X-PagerDuty-Signature"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/webhooks/sentry",
+          "purpose": "Sentry issues, errors, issue alerts and metric alerts.",
+          "targets": [
+            "POST /api/intake/bugs",
+            "POST /api/intake/alerts"
+          ],
+          "verification": {
+            "secret": "SENTRY_CLIENT_SECRET",
+            "header": "Sentry-Hook-Signature"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/webhooks/linear",
+          "purpose": "Linear issue creates and updates.",
+          "targets": [
+            "POST /api/intake/bugs",
+            "POST /api/intake/feature-requests"
+          ],
+          "verification": {
+            "secret": "LINEAR_WEBHOOK_SECRET",
+            "header": "Linear-Signature"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/webhooks/generic",
+          "purpose": "Any JSON alert, bug or feature request.",
+          "targets": [
+            "POST /api/intake/alerts",
+            "POST /api/intake/bugs",
+            "POST /api/intake/feature-requests"
+          ],
+          "verification": {
+            "secret": "GENERIC_WEBHOOK_SECRET",
+            "header": "X-Blasto-Signature-256 or X-Blasto-Webhook-Secret"
+          }
+        }
+      ]
+    }
+  ],
+  "consumes": [
+    {
+      "service": "core",
+      "interface": "intake",
+      "api_version": "v1",
+      "required_capabilities": [],
+      "required_endpoints": [
+        {
+          "method": "POST",
+          "path": "/api/intake/alerts",
+          "required_request_fields": [
+            "source",
+            "title",
+            "description",
+            "severity",
+            "dedup_key",
+            "status",
+            "summary"
+          ],
+          "optional_request_fields": [
+            "event",
+            "service",
+            "environment",
+            "repo",
+            "source_id",
+            "source_url",
+            "occurred_at",
+            "incident_id",
+            "stack_trace",
+            "exception_class",
+            "attributes"
+          ]
+        },
+        {
+          "method": "POST",
+          "path": "/api/intake/bugs",
+          "required_request_fields": [
+            "source",
+            "title",
+            "description",
+            "severity",
+            "dedup_key",
+            "severity_hint"
+          ],
+          "optional_request_fields": [
+            "event",
+            "service",
+            "environment",
+            "repo",
+            "source_id",
+            "source_url",
+            "occurred_at",
+            "app",
+            "route",
+            "exception_class",
+            "stack_trace",
+            "repro_steps",
+            "expected_behavior",
+            "user_id",
+            "attributes"
+          ]
+        },
+        {
+          "method": "POST",
+          "path": "/api/intake/feature-requests",
+          "required_request_fields": [
+            "source",
+            "title",
+            "description",
+            "severity",
+            "dedup_key"
+          ],
+          "optional_request_fields": [
+            "event",
+            "service",
+            "environment",
+            "repo",
+            "source_id",
+            "source_url",
+            "occurred_at",
+            "problem_statement",
+            "expected_behavior",
+            "acceptance_criteria",
+            "target_module",
+            "route",
+            "user_id",
+            "attributes"
+          ]
+        }
+      ],
+      "fallback_behavior": "Answer 502, 503 or 504 with a short error code so the sender can retry. Never queue or retry inside this service."
+    }
+  ]
+}

@@ -1,0 +1,173 @@
+import { Decision, ignore, reject, submit } from "./intake.blasto";
+import { isObject, read, readAny, size } from "./json.blasto";
+import { severityOr } from "./severity.blasto";
+import { before, clip, firstOf } from "./text.blasto";
+
+/// Name the payload fields this adapter reads. Issues and events share their field names.
+export function sentryFields(): string {
+    const shared = "title message culprit level platform release environment event_id id issue_id issue_url web_url permalink shortId "
+        + "datetime firstSeen lastSeen project project/slug project/name project/platform metadata/title metadata/type metadata/value "
+        + "logentry/formatted tags/*/* tags/*/key tags/*/value exception/values/last/type exception/values/last/value "
+        + "exception/values/last/stacktrace/frames/tail/filename exception/values/last/stacktrace/frames/tail/module "
+        + "exception/values/last/stacktrace/frames/tail/function exception/values/last/stacktrace/frames/tail/lineno";
+    const fields: string[] = ["/action /id /culprit /level /message /url /project /project_name /project_slug /data/triggered_rule "
+        + "/data/description_title /data/description_text /data/web_url /data/metric_alert/id /data/metric_alert/identifier "
+        + "/data/metric_alert/title /data/metric_alert/date_detected /data/metric_alert/projects/* "
+        + "/data/metric_alert/alert_rule/name /data/metric_alert/alert_rule/query"];
+    for (const place of ["/data/issue/", "/data/error/", "/data/event/", "/event/"]) {
+        for (const field of shared.split(" ")) {
+            fields.push(place + field);
+        }
+    }
+    return fields.join(" ");
+}
+
+/// Write the newest exception and up to 40 frames, newest first.
+export function stackTrace(data: Map<string, string>, event: string): string {
+    const exception = event + "/exception/values/last";
+    if (!isObject(data, exception)) {
+        return "";
+    }
+    const frames = exception + "/stacktrace/frames";
+    let left = size(data, frames);
+    const type_name = read(data, exception + "/type");
+    const message = read(data, exception + "/value");
+    if (left === 0 && type_name === "" && message === "") {
+        return "";
+    }
+    const written: string[] = [message === "" ? firstOf([type_name, "Error"]) : firstOf([type_name, "Error"]) + ": " + message];
+    while (left > 0 && written.length <= 40) {
+        left--;
+        const frame = frames + "/" + left.toString();
+        const file = firstOf([readAny(data, [frame + "/filename", frame + "/module"]), "unknown"]);
+        const name = firstOf([read(data, frame + "/function"), "anonymous"]);
+        const line = read(data, frame + "/lineno");
+        written.push(`  at ${name} (${line === "" ? file : file + ":" + line})`);
+    }
+    return written.join("\n");
+}
+
+/// Read one tag. Sentry sends tags as [name, value] pairs or as objects.
+export function tag(data: Map<string, string>, event: string, name: string): string {
+    for (let i: u32 = 0; i < size(data, event + "/tags") && i < 50; i++) {
+        const item = event + "/tags/" + i.toString();
+        if (readAny(data, [item + "/0", item + "/key"]) === name) {
+            return readAny(data, [item + "/1", item + "/value"]);
+        }
+    }
+    return "";
+}
+
+/// Read the last part of an address such as .../issues/123/.
+export function lastPart(address: string): string {
+    return clip(before(address, "?"), 1000).stripSuffix("/").split("/").at(-1) ?? "";
+}
+
+/// Build a report from an issue or an error event.
+export function sentryReport(data: Map<string, string>, at: string, event: string): Map<string, string> {
+    const report = new Map<string, string>();
+    const last = at + "/exception/values/last";
+    const exception = isObject(data, last) ? last : at + "/metadata";
+    const culprit = readAny(data, [at + "/culprit", "/culprit"]);
+    const level = readAny(data, [at + "/level", "/level"]);
+    // Issues carry a project object. Events carry only its number.
+    const project = readAny(data, [at + "/project/slug", at + "/project/name", "/project_slug", "/project_name", at + "/project", "/project"]);
+    const issue = firstOf([read(data, at + "/issue_id"), lastPart(read(data, at + "/issue_url")),
+        at === "/data/issue" ? read(data, at + "/id") : "", read(data, "/id"), readAny(data, [at + "/event_id", at + "/id"])]);
+    const place = firstOf([read(data, at + "/environment"), tag(data, at, "environment")]);
+    report.set("source", "sentry");
+    report.set("event", event);
+    report.set("title", readAny(data, [at + "/title", at + "/metadata/title", at + "/message", "/message", at + "/logentry/formatted"]));
+    report.set("description", firstOf([read(data, exception + "/value"), read(data, at + "/message"), culprit]));
+    report.set("severity", severityOr(level, "high"));
+    report.set("service", project);
+    report.set("app", project);
+    report.set("environment", place);
+    report.set("exception_class", read(data, exception + "/type"));
+    report.set("stack_trace", stackTrace(data, at));
+    report.set("source_id", issue);
+    report.set("source_url", readAny(data, [at + "/web_url", at + "/permalink", at + "/issue_url", "/url"]));
+    report.set("occurred_at", readAny(data, [at + "/datetime", at + "/lastSeen", at + "/firstSeen"]));
+    report.set("dedup_key", issue === "" ? "" : "sentry:issue:" + issue);
+    report.set("attributes.culprit", culprit);
+    report.set("attributes.level", level);
+    report.set("attributes.project", project);
+    report.set("attributes.platform", readAny(data, [at + "/platform", at + "/project/platform"]));
+    report.set("attributes.release", firstOf([read(data, at + "/release"), tag(data, at, "release")]));
+    report.set("attributes.short_id", read(data, at + "/shortId"));
+    return report;
+}
+
+export function metricAlert(data: Map<string, string>, action: string): Decision {
+    const id = readAny(data, ["/data/metric_alert/id", "/data/metric_alert/identifier"]);
+    if (id === "" || !["critical", "warning", "resolved"].includes(action)) {
+        return id === "" ? reject(400, "invalid_payload") : ignore("unsupported_action");
+    }
+    const project = read(data, "/data/metric_alert/projects/0");
+    const report = new Map<string, string>();
+    report.set("source", "sentry");
+    report.set("event", "metric_alert." + action);
+    report.set("title", readAny(data, ["/data/description_title", "/data/metric_alert/alert_rule/name", "/data/metric_alert/title"]));
+    report.set("description", read(data, "/data/description_text"));
+    report.set("status", action === "resolved" ? "resolved" : "triggered");
+    report.set("severity", action === "resolved" ? "info" : severityOr(action, "high"));
+    report.set("service", project);
+    report.set("source_id", id);
+    report.set("incident_id", id);
+    report.set("source_url", read(data, "/data/web_url"));
+    report.set("occurred_at", read(data, "/data/metric_alert/date_detected"));
+    report.set("dedup_key", "sentry:metric:" + id);
+    report.set("attributes.project", project);
+    report.set("attributes.rule", read(data, "/data/metric_alert/alert_rule/name"));
+    report.set("attributes.query", read(data, "/data/metric_alert/alert_rule/query"));
+    return submit("alert", report);
+}
+
+/// Name the resource when the Sentry-Hook-Resource header is absent.
+export function guessResource(data: Map<string, string>): string {
+    if (isObject(data, "/data/issue")) {
+        return "issue";
+    }
+    if (isObject(data, "/data/error")) {
+        return "error";
+    }
+    if (isObject(data, "/data/metric_alert")) {
+        return "metric_alert";
+    }
+    if (isObject(data, "/data/event")) {
+        return "event_alert";
+    }
+    return isObject(data, "/event") ? "legacy" : "";
+}
+
+/// Send issues and errors to bugs. Send triggered alert rules to alerts.
+export function fromSentry(data: Map<string, string>, header_resource: string): Decision {
+    const resource = header_resource === "" ? guessResource(data) : header_resource;
+    const action = read(data, "/action");
+    if (resource === "") {
+        return reject(400, "invalid_payload");
+    }
+    if (resource === "metric_alert") {
+        return metricAlert(data, action);
+    }
+    if (resource === "legacy") {
+        return submit("bug", sentryReport(data, "/event", "legacy"));
+    }
+    if (!["issue", "error", "event_alert"].includes(resource)) {
+        return ignore("unsupported_event");
+    }
+    const at = resource === "event_alert" ? "/data/event" : "/data/" + resource;
+    if (!isObject(data, at)) {
+        return reject(400, "invalid_payload");
+    }
+    if (resource === "issue" && action !== "created" && action !== "unresolved") {
+        return ignore("unsupported_action");
+    }
+    const report = sentryReport(data, at, action === "" ? resource : resource + "." + action);
+    if (resource === "event_alert") {
+        report.set("status", "triggered");
+        report.set("attributes.rule", read(data, "/data/triggered_rule"));
+        return submit("alert", report);
+    }
+    return submit("bug", report);
+}

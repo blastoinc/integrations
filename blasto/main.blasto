@@ -1,0 +1,427 @@
+import { fromGeneric, genericFields } from "./generic.blasto";
+import { fromGithub, githubFields } from "./github.blasto";
+import { Decision, reject, respond } from "./intake.blasto";
+import { pick, read, size } from "./json.blasto";
+import { fromLinear, linearFields } from "./linear.blasto";
+import { fromPagerduty, pagerdutyFields } from "./pagerduty.blasto";
+import { fromSentry, sentryFields } from "./sentry.blasto";
+import { kindFromLabels, severityFromLabels, severityOf, severityOr } from "./severity.blasto";
+import { formDecode, fromSlackCommand, fromSlackEvent, parseTyped, slackFields } from "./slack.blasto";
+import { header, section, sections, shortKey } from "./text.blasto";
+
+/// Name the payload fields the adapter for a path reads.
+function wanted(path: string): string {
+    return match (path) {
+        "/webhooks/github" => githubFields(),
+        "/webhooks/slack" => slackFields(),
+        "/webhooks/pagerduty" => pagerdutyFields(),
+        "/webhooks/sentry" => sentryFields(),
+        "/webhooks/linear" => linearFields(),
+        _ => genericFields(),
+    };
+}
+
+/// Send a readable JSON payload to the adapter for its path.
+function adapt(path: string, headers: string, data: Map<string, string>): Decision {
+    return match (path) {
+        "/webhooks/github" => fromGithub(data, header(headers, "x-github-event")),
+        "/webhooks/slack" => fromSlackEvent(data),
+        "/webhooks/pagerduty" => fromPagerduty(data),
+        "/webhooks/sentry" => fromSentry(data, header(headers, "sentry-hook-resource")),
+        "/webhooks/linear" => fromLinear(data),
+        _ => fromGeneric(data),
+    };
+}
+
+/// Decide what to do with one HTTP request. Headers are "name: value" lines.
+function decide(method: string, path: string, headers: string, body: string): Decision {
+    const allowed = match (path) {
+        "/health" => "GET",
+        "/webhooks/github" | "/webhooks/slack" | "/webhooks/pagerduty" => "POST",
+        "/webhooks/sentry" | "/webhooks/linear" | "/webhooks/generic" => "POST",
+        _ => "",
+    };
+    if (allowed === "") {
+        return reject(404, "not_found");
+    }
+    if (method !== allowed) {
+        const refusal = reject(405, "method_not_allowed");
+        return { action: refusal.action, status: refusal.status, allow: allowed, response: refusal.response, target_path: "", payload: "" };
+    }
+    if (path === "/health") {
+        return respond(200, "{\"ok\":true,\"service\":\"blasto-integrations\"}");
+    }
+    if (path === "/webhooks/slack" && header(headers, "content-type").toLowerCase().startsWith("application/x-www-form-urlencoded")) {
+        return fromSlackCommand(body);
+    }
+    const data = pick(body, wanted(path));
+    if (data.has("broken")) {
+        return reject(400, "invalid_json");
+    }
+    return adapt(path, headers, data);
+}
+
+function main(@stdin body: string, method: string, path: string, headers: string): void {
+    console.log(JSON.stringify(decide(method, path, headers, body)));
+}
+
+// Tests use made-up payloads and never contact a server.
+
+function post(path: string, headers: string, body: string): Decision {
+    return decide("POST", "/webhooks/" + path, headers, body);
+}
+
+/// Read one field of the payload sent to Blasto Core.
+function sent(decision: Decision, name: string): string {
+    return read(pick(decision.payload, "/" + name), "/" + name);
+}
+
+/// Summarize where a request goes, such as "forward 200 /api/intake/bugs" or "respond 400 invalid_json".
+function outcome(decision: Decision): string {
+    const answer = pick(decision.response, "/error /reason");
+    const detail = decision.action === "forward" ? decision.target_path : read(answer, "/error") + read(answer, "/reason");
+    return `${decision.action} ${decision.status} ${detail}`;
+}
+
+// Routes and methods.
+test(decide("GET", "/health", "", "").response === "{\"ok\":true,\"service\":\"blasto-integrations\"}");
+test(decide("GET", "/health", "", "").status === 200);
+test(outcome(decide("POST", "/health", "", "")) === "respond 405 method_not_allowed");
+test(decide("POST", "/health", "", "").allow === "GET");
+test(outcome(decide("GET", "/webhooks/github", "", "")) === "respond 405 method_not_allowed");
+test(decide("PUT", "/webhooks/generic", "", "{}").allow === "POST");
+test(["/", "/webhooks", "/webhooks/", "/webhooks/github/", "/webhooks/other", "/api/intake/bugs"].every(path => outcome(decide("POST", path, "", "{}")) === "respond 404 not_found") === true);
+test(["github", "slack", "pagerduty", "sentry", "linear", "generic"].every(path => outcome(post(path, "", "{\"a\":")) === "respond 400 invalid_json") === true);
+test(["github", "slack", "pagerduty", "sentry", "linear", "generic"].every(path => post(path, "x-github-event: issues", "{}").status === 400) === true);
+
+// The JSON reader accepts every valid document and marks every broken one.
+function isBroken(json: string): boolean {
+    return pick(json, "/a").has("broken");
+}
+test(["{}", "[]", " [ { } , [ ] ] ", "\"x\"", "0", "-1.5e+3", "null", "{\"a\":[1,{\"b\":null}],\"c\":true}\n"].every(json => !isBroken(json)) === true);
+test(["", " ", "{", "[1,]", "{\"a\":1,}", "{} {}", "[1 2]", "{\"a\" 1}", "tru", "{1:2}", "]", "[}", "{]", "{\"a\"}", "{\"a\":}", "{,}"].every(json => isBroken(json)) === true);
+test(["\"open", "[1", "{\"a\":\"\\x\"}", "{\"a\":\"\n\"}", "{\"a\":1-}", "{\"a\":+1}", "1 1", "{\"a\":1}}"].every(json => isBroken(json)) === true);
+test(isBroken("[".repeat(65) + "]".repeat(65)) === true);
+test(isBroken("[".repeat(64) + "]".repeat(64)) === false);
+test(["0", "-0", "10", "-1.50", "1e9", "0.1E-7", "2e+3", "true", "false", "null"].every(token => !isBroken(token) && !isBroken(`[${token}]`)) === true);
+test(["-", "01", "-01", "1.", ".5", "1.2.3", "1-2", "1e", "1e+", "1e2.5", "+1", "1e2e3", "True", "NaN"].every(token => isBroken(token) && isBroken(`[${token}]`)) === true);
+// Fields no adapter reads are checked too.
+test(["{\"z\":01}", "{\"z\":1-2}", "{\"z\":\"\\q\"}", "{\"z\":\"\\u12g4\"}", "{\"z\":\"\\u12\"}", "{\"\\q\":1}", "{\"z\":\"a\tb\"}"].every(json => isBroken(json)) === true);
+test(["{\"z\":\"\\\" \\\\ \\/ \\b\\f\\n\\r\\t \\u00E9\\ud83d\\ude00\"}", "{\"\\u0061\":1}"].every(json => !isBroken(json)) === true);
+test(isBroken("{\"a\":\"cut \\ud83d\"}") === true);
+test(read(pick("{\"a\":\"\\ud83d\\ude00\"}", "/a"), "/a") === "😀");
+test(read(pick("{\"a\":{\"b\":\"x\\n\\u00e9 \\\"q\\\" 😀\"}}", "/a/b"), "/a/b") === "x\né \"q\" 😀");
+test(read(pick("{\"b\":1,\"a\":{\"b\":2}}", "/a/b"), "/a/b") === "2");
+test(read(pick("{\"b\":1,\"a\":{\"b\":2}}", "/a/b"), "/b") === "");
+test(pick("{\"skip\":{\"a\":1},\"list\":[{\"a\":2}]}", "/a").size === 1);
+test(read(pick("[[\"k\",\"v\"],[\"n\",3]]", "/*/*"), "/1/1") === "3");
+test(size(pick("{\"a\":[1,2,3]}", "/a/*"), "/a") === 3);
+test(read(pick("{\"a\":[{\"b\":1,\"c\":9},{\"b\":2}]}", "/a/last/b /a/last/c"), "/a/last/b") === "2");
+test(read(pick("{\"a\":[{\"b\":1,\"c\":9},{\"b\":2}]}", "/a/last/b /a/last/c"), "/a/last/c") === "");
+// Maps and lists stop at 1,024 entries, so long lists must stay bounded.
+function longList(count: u32): string {
+    return "{\"a\":[" + "{\"b\":1,\"c\":[1,2],\"d\":\"x\"},".repeat(i64(count)) + "{\"b\":2}]}";
+}
+test(size(pick(longList(3000), "/a/tail/b /a/tail/d"), "/a") === 3001);
+test((pick(longList(3000), "/a/tail/b /a/tail/d").size < 130) === true);
+test(read(pick(longList(3000), "/a/tail/b"), "/a/3000/b") === "2");
+test(read(pick(longList(3000), "/a/*/b"), "/a/49/b") === "1");
+test(read(pick(longList(3000), "/a/*/b"), "/a/50/b") === "");
+
+// Severity and label words.
+test(["critical", "FATAL", " P1 ", "sev1", "urgent", "p0"].every(word => severityOf(word) === "critical") === true);
+test(["high", "Error", "p2", "major"].every(word => severityOf(word) === "high") === true);
+test(["warning", "medium", "P3", "moderate"].every(word => severityOf(word) === "medium") === true);
+test(["low", "minor", "p4"].every(word => severityOf(word) === "low") === true);
+test(["info", "debug", "notice", "p5"].every(word => severityOf(word) === "info") === true);
+test(severityOf("purple") === "");
+test(severityOr("purple", "medium") === "medium");
+test(severityFromLabels(["low", "severity: high", "docs"]) === "high");
+test(severityFromLabels(["priority/critical", "p3"]) === "critical");
+test(severityFromLabels(["docs"]) === "");
+test(kindFromLabels(["type: Feature Request"]) === "feature_request");
+test(kindFromLabels(["enhancement", "Bug"]) === "bug");
+test(kindFromLabels(["docs"]) === "");
+
+// Headers and Markdown sections.
+test(header("content-type: a/b\nX-GitHub-Event: issues", "x-github-event") === "issues");
+test(header("content-type: a/b", "x-github-event") === "");
+test(section(sections("### Severity\r\n\r\nHigh\r\n### Other\nx"), ["severity"]) === "High");
+test(section(sections("## Steps to reproduce:\n1. a\n```\n# not a heading\n```\n2. b"), ["steps to reproduce"]) === "1. a\n```\n# not a heading\n```\n2. b");
+test(section(sections("### Severity\n_No response_"), ["severity"]) === "");
+test(section(sections("### Problem\n```\nopen fence"), ["problem"]) === "```\nopen fence");
+test(section(sections("line\n".repeat(5000) + "# Problem\nyes"), ["problem"]) === "yes");
+
+// GitHub issues.
+function githubIssue(action: string, added: string, labels: string, title: string, extra: string): Decision {
+    const names = labels.split(",").filter(name => name !== "").map(name => `{"id":7,"name":${JSON.stringify(name)}}`).join(",");
+    const body = "### Product / Repository\n\nexample/widgets\n\n### Severity\n\nLow\n\n### Reproduction Steps\n\n1. Save\n\n### Expected Behavior\n\nIt saves";
+    return post("github", "x-github-event: issues", `{"action":"${action}","label":{"name":"${added}"},"issue":{"number":42,"state":"open",`
+        + `"title":${JSON.stringify(title)},"html_url":"https://github.com/example/app/issues/42","user":{"id":9,"login":"someone"},`
+        + `"labels":[${names}],"body":${JSON.stringify(body)}${extra}},"repository":{"name":"app","full_name":"example/app"}}`);
+}
+test(outcome(githubIssue("labeled", "bug", "bug,triage", "Save fails", "")) === "forward 200 /api/intake/bugs");
+test(outcome(githubIssue("labeled", "enhancement", "enhancement", "Dark mode", "")) === "forward 200 /api/intake/feature-requests");
+test(outcome(githubIssue("labeled", "triage", "bug,triage", "Save fails", "")) === "respond 200 not_a_type_label");
+test(outcome(githubIssue("opened", "", "bug", "Save fails", "")) === "respond 200 awaiting_labeled_event");
+test(outcome(githubIssue("opened", "", "", "[Bug] Save fails", "")) === "forward 200 /api/intake/bugs");
+test(outcome(githubIssue("opened", "", "docs", "feat: dark mode", "")) === "forward 200 /api/intake/feature-requests");
+test(outcome(githubIssue("opened", "", "", "Dark mode", ",\"type\":{\"name\":\"Feature\"}")) === "forward 200 /api/intake/feature-requests");
+test(outcome(githubIssue("opened", "", "", "Hello", "")) === "respond 200 untyped_issue");
+test(outcome(githubIssue("reopened", "", "bug", "Save fails", "")) === "forward 200 /api/intake/bugs");
+test(outcome(githubIssue("edited", "", "bug", "Save fails", "")) === "respond 200 unsupported_action");
+test(outcome(githubIssue("labeled", "bug", "bug,Spam", "Save fails", "")) === "respond 200 blocked_label");
+test(outcome(githubIssue("labeled", "bug", "bug", "Save fails", ",\"state\":\"closed\"")) === "respond 200 closed_issue");
+test(outcome(githubIssue("labeled", "bug", "bug", " ", "")) === "respond 400 missing_title");
+test(sent(githubIssue("labeled", "bug", "bug", "Save fails", ""), "dedup_key") === "github:example/app#42");
+test(sent(githubIssue("labeled", "bug", "bug", "Save fails", ""), "repo") === "example/app");
+test(sent(githubIssue("labeled", "bug", "bug", "Save fails", ""), "attributes/reported_repo") === "example/widgets");
+test(sent(githubIssue("labeled", "bug", "bug", "Save fails", ""), "severity") === "low");
+test(sent(githubIssue("labeled", "bug", "bug,P1", "Save fails", ""), "severity_hint") === "critical");
+test(sent(githubIssue("labeled", "bug", "bug", "Save fails", ""), "repro_steps") === "1. Save");
+test(sent(githubIssue("labeled", "bug", "bug", "Save fails", ""), "expected_behavior") === "It saves");
+test(sent(githubIssue("labeled", "bug", "bug", "Save fails", ""), "user_id") === "github:9");
+test(githubIssue("labeled", "bug", "bug", "Save fails", "").payload.includes("someone") === false);
+
+// GitHub alerts.
+function githubEvent(event: string, content: string): Decision {
+    return post("github", "x-github-event: " + event, `{${content},"repository":{"name":"app","full_name":"example/app","default_branch":"main"}}`);
+}
+function workflow(conclusion: string, branch: string): Decision {
+    return githubEvent("workflow_run", `"action":"completed","workflow_run":{"id":5,"name":"CI","workflow_id":3,"head_branch":"${branch}","conclusion":"${conclusion}"}`);
+}
+test(outcome(workflow("failure", "main")) === "forward 200 /api/intake/alerts");
+test(outcome(workflow("success", "main")) === "respond 200 no_failure");
+test(outcome(workflow("cancelled", "main")) === "respond 200 no_failure");
+test(sent(workflow("failure", ""), "title") === "Workflow CI failed");
+test(outcome(githubEvent("workflow_run", "\"action\":\"completed\",\"workflow_run\":{\"conclusion\":\"failure\"}")) === "respond 400 invalid_payload");
+test(outcome(githubEvent("workflow_run", "\"action\":\"completed\",\"workflow_run\":null")) === "respond 200 no_failure");
+test(outcome(githubEvent("deployment_status", "\"deployment_status\":{\"state\":\"error\"}")) === "respond 400 invalid_payload");
+test(outcome(githubEvent("dependabot_alert", "\"action\":\"created\",\"alert\":null")) === "respond 400 invalid_payload");
+test(outcome(githubEvent("code_scanning_alert", "\"action\":\"created\",\"alert\":{\"number\":1}")) === "respond 400 missing_title");
+test(outcome(githubEvent("issues", "\"action\":\"opened\",\"issue\":null")) === "respond 400 invalid_payload");
+test(outcome(post("github", "x-github-event: issues", "{\"action\":\"opened\",\"issue\":{\"number\":1}}")) === "respond 400 invalid_payload");
+test(sent(workflow("failure", "main"), "severity") === "high");
+test(sent(workflow("timed_out", "topic"), "severity") === "medium");
+test(sent(workflow("failure", "main"), "title") === "Workflow CI failed on main");
+test(sent(workflow("failure", "main"), "dedup_key") === "github:example/app:workflow:3:main");
+test(sent(githubEvent("deployment_status", "\"deployment_status\":{\"state\":\"failure\"},\"deployment\":{\"id\":1,\"environment\":\"Production\"}"), "severity") === "critical");
+test(outcome(githubEvent("deployment_status", "\"deployment_status\":{\"state\":\"success\"}")) === "respond 200 no_failure");
+function dependabot(action: string): Decision {
+    return githubEvent("dependabot_alert", `"action":"${action}","alert":{"number":8,"security_advisory":{"summary":"Bad parse","severity":"moderate","ghsa_id":"GHSA-x"}}`);
+}
+test(outcome(dependabot("created")) === "forward 200 /api/intake/alerts");
+test(sent(dependabot("created"), "severity") === "medium");
+test(sent(dependabot("created"), "attributes/advisory") === "GHSA-x");
+test(sent(dependabot("fixed"), "status") === "resolved");
+test(sent(dependabot("fixed"), "dedup_key") === sent(dependabot("created"), "dedup_key"));
+test(outcome(dependabot("assignees_changed")) === "respond 200 unsupported_action");
+test(sent(githubEvent("code_scanning_alert", "\"action\":\"created\",\"alert\":{\"number\":2,\"rule\":{\"description\":\"SQL injection\",\"security_severity_level\":\"critical\"}}"), "severity") === "critical");
+function leaked(): Decision {
+    return githubEvent("secret_scanning_alert", "\"action\":\"created\",\"alert\":{\"number\":4,\"secret_type\":\"example_token\",\"secret\":\"do-not-copy\"}");
+}
+test(sent(leaked(), "title") === "Secret detected: example_token");
+test(leaked().payload.includes("do-not-copy") === false);
+test(outcome(githubEvent("ping", "\"zen\":\"x\"")) === "respond 200 ping");
+test(outcome(githubEvent("star", "\"action\":\"created\"")) === "respond 200 unsupported_event");
+test(outcome(post("github", "", "{}")) === "respond 400 missing_event_header");
+
+// Slack events.
+function slackMessage(text: string, extra: string): Decision {
+    return post("slack", "content-type: application/json", `{"token":"do-not-copy","type":"event_callback","team_id":"T1",`
+        + `"event":{"type":"app_mention","user":"U1","channel":"C1","ts":"17.5","text":${JSON.stringify(text)}${extra}}}`);
+}
+test(post("slack", "", "{\"token\":\"t\",\"type\":\"url_verification\",\"challenge\":\"a\\\"b\"}").response === "{\"challenge\":\"a\\\"b\"}");
+test(post("slack", "", "{\"type\":\"url_verification\",\"challenge\":\"abc\"}").action === "respond");
+test(outcome(post("slack", "", "{\"type\":\"url_verification\"}")) === "respond 400 invalid_payload");
+test(outcome(slackMessage("<@U123> bug high: Save fails\nMore", "")) === "forward 200 /api/intake/bugs");
+test(sent(slackMessage("<@U123> bug high: Save fails\nMore", ""), "title") === "Save fails");
+test(sent(slackMessage("<@U123> bug high: Save fails\nMore", ""), "description") === "Save fails\nMore");
+test(sent(slackMessage("<@U123> bug high: Save fails\nMore", ""), "severity") === "high");
+test(sent(slackMessage("bug: a &lt;b&gt; &amp;amp;", ""), "title") === "a <b> &amp;");
+test(sent(slackMessage("alert: API down", ""), "dedup_key") === "slack:T1:C1:17.5");
+test(slackMessage("alert: API down", "").payload.includes("do-not-copy") === false);
+test(outcome(slackMessage("alert: API down", ",\"subtype\":\"bot_message\"")) === "forward 200 /api/intake/alerts");
+test(outcome(slackMessage("Feature request: Dark mode", "")) === "forward 200 /api/intake/feature-requests");
+test(outcome(slackMessage("alert: API down", ",\"subtype\":\"message_changed\"")) === "respond 200 unsupported_event");
+test(outcome(slackMessage("thanks everyone", "")) === "respond 200 no_report_word");
+test(outcome(slackMessage("bug:", "")) === "respond 200 no_report_word");
+test(outcome(post("slack", "", "{\"type\":\"app_rate_limited\"}")) === "respond 200 unsupported_event");
+test(parseTyped("alert high latency on checkout").text === "high latency on checkout");
+test(parseTyped("alert high latency on checkout").severity === "");
+test(parseTyped("bug login page: blank").text === "login page: blank");
+test(parseTyped("bugs are fun").kind === "");
+test(parseTyped("feature request dark mode").text === "dark mode");
+test(parseTyped("feature requests list").text === "requests list");
+test(outcome(post("slack", "", "{\"type\":\"url_verification\",\"challenge\":{\"a\":1}}")) === "respond 400 invalid_payload");
+test(outcome(post("slack", "", "{\"type\":\"event_callback\",\"event\":{\"type\":\"message\",\"text\":\"bug: x\"}}")) === "respond 400 invalid_payload");
+test(outcome(post("slack", "", "{\"type\":\"event_callback\"}")) === "respond 200 unsupported_event");
+
+// Slack slash commands.
+function command(body: string): Decision {
+    return post("slack", "content-type: application/x-www-form-urlencoded; charset=utf-8", body);
+}
+test(formDecode("a+b%2Bc%C3%A9%F0%9F%98%80") === "a b+cé😀");
+test(formDecode("%zz1%") === "?1");
+test(formDecode("%C3%A9".repeat(1500)).length === 1500);
+test(outcome(command("command=%2Fblasto&text=bug+critical%3A+Save+fails&team_id=T1&channel_id=C1&user_id=U1&trigger_id=9.9&token=do-not-copy")) === "forward 200 /api/intake/bugs");
+test(sent(command("command=%2Fblasto&text=bug+critical%3A+Save+fails&team_id=T1&channel_id=C1&trigger_id=9.9"), "severity") === "critical");
+test(sent(command("command=%2Fblasto&text=bug%3A+Save+fails&team_id=T1&channel_id=C1&trigger_id=9.9"), "dedup_key") === "slack:T1:C1:9.9");
+test(command("command=%2Fblasto&text=bug%3A+x&trigger_id=1&token=do-not-copy").payload.includes("do-not-copy") === false);
+test(command("command=%2Falert&text=API+down&trigger_id=1").response === "{\"response_type\":\"ephemeral\",\"text\":\"Alert sent to Blasto.\"}");
+test(outcome(command("command=%2Falert&text=API+down&trigger_id=1")) === "forward 200 /api/intake/alerts");
+test(outcome(command("command=%2Fblasto-feature&text=Dark+mode&trigger_id=1")) === "forward 200 /api/intake/feature-requests");
+test(command("command=%2Fblasto&text=").response.includes("Start with bug, feature or alert") === true);
+test(command("command=%2Fblasto&text=").status === 200);
+test(outcome(command("ssl_check=1&token=x")) === "respond 200 ssl_check");
+test(outcome(command("payload=%7B%7D")) === "respond 200 unsupported_event");
+test(outcome(command("a=b")) === "respond 400 invalid_payload");
+test(outcome(command("a&".repeat(2000))) === "respond 400 invalid_payload");
+
+// PagerDuty V3 incidents.
+function pagerduty(event_type: string, urgency: string, priority: string): Decision {
+    return post("pagerduty", "", `{"event":{"id":"01","event_type":"${event_type}","occurred_at":"2026-01-01T00:00:00Z","data":{"id":"PGR0VU2","type":"incident",`
+        + `"html_url":"https://example.pagerduty.com/incidents/PGR0VU2","number":2,"status":"acknowledged","incident_key":"key-1","title":"API is down",`
+        + `"service":{"id":"PF9","summary":"API Service"},"priority":${priority},"urgency":"${urgency}"}}}`);
+}
+test(outcome(pagerduty("incident.triggered", "high", "null")) === "forward 200 /api/intake/alerts");
+test(pagerduty("incident.triggered", "low", "{\"summary\":\"P1\"}").payload === "{\"source\":\"pagerduty\",\"event\":\"incident.triggered\",\"title\":\"API is down\",\"description\":\"API is down\",\"severity\":\"critical\",\"service\":\"API Service\",\"dedup_key\":\"pagerduty:key-1\",\"source_id\":\"PGR0VU2\",\"source_url\":\"https:\\/\\/example.pagerduty.com\\/incidents\\/PGR0VU2\",\"occurred_at\":\"2026-01-01T00:00:00Z\",\"status\":\"triggered\",\"summary\":\"API is down\",\"incident_id\":\"PGR0VU2\",\"attributes\":{\"incident_number\":\"2\",\"priority\":\"P1\",\"urgency\":\"low\"}}");
+test(sent(pagerduty("incident.triggered", "high", "null"), "severity") === "high");
+test(sent(pagerduty("incident.triggered", "low", "null"), "severity") === "low");
+test(sent(pagerduty("incident.triggered", "low", "{\"summary\":\"Custom\"}"), "severity") === "low");
+test(sent(pagerduty("incident.acknowledged", "high", "null"), "status") === "acknowledged");
+test(sent(pagerduty("incident.resolved", "high", "null"), "status") === "resolved");
+test(sent(pagerduty("incident.priority_updated", "high", "null"), "status") === "acknowledged");
+test(outcome(pagerduty("incident.annotated", "high", "null")) === "respond 200 unsupported_event");
+test(outcome(pagerduty("pagey.ping", "high", "null")) === "respond 200 unsupported_event");
+test(sent(post("pagerduty", "", "{\"event\":{\"event_type\":\"incident.triggered\",\"data\":{\"id\":\"P1\",\"title\":\"x\"}}}"), "dedup_key") === "pagerduty:P1");
+test(outcome(post("pagerduty", "", "{\"event\":{\"event_type\":\"incident.triggered\",\"data\":null}}")) === "respond 400 invalid_payload");
+test(outcome(post("pagerduty", "", "{\"event\":{\"event_type\":\"incident.triggered\",\"data\":{\"id\":\"P1\"}}}")) === "respond 400 missing_title");
+
+// Sentry issues, errors and alert rules.
+function sentryIssue(action: string, headers: string): Decision {
+    return post("sentry", headers, `{"action":"${action}","data":{"issue":{"id":"123","shortId":"APP-1","title":"TypeError: x is null","culprit":"app/save in run","level":"fatal",`
+        + `"web_url":"https://example.sentry.io/issues/123/","project":{"id":"1","name":"App","slug":"app","platform":"node"},"metadata":{"type":"TypeError","value":"x is null"}}}}`);
+}
+test(outcome(sentryIssue("created", "sentry-hook-resource: issue")) === "forward 200 /api/intake/bugs");
+test(outcome(sentryIssue("unresolved", "")) === "forward 200 /api/intake/bugs");
+test(outcome(sentryIssue("resolved", "sentry-hook-resource: issue")) === "respond 200 unsupported_action");
+test(sent(sentryIssue("created", ""), "severity") === "critical");
+test(sent(sentryIssue("created", ""), "service") === "app");
+test(sent(sentryIssue("created", ""), "exception_class") === "TypeError");
+test(sent(sentryIssue("created", ""), "dedup_key") === "sentry:issue:123");
+test(sent(sentryIssue("created", ""), "attributes/culprit") === "app/save in run");
+function sentryEvent(name: string, action: string, frames: u32): Decision {
+    const frame = "{\"filename\":\"lib.js\",\"function\":\"call\",\"lineno\":7,\"vars\":{\"password\":\"do-not-copy\"},\"pre_context\":[\"a\",\"b\"]},";
+    return post("sentry", "sentry-hook-resource: " + name, `{"action":"${action}","data":{"triggered_rule":"Many errors","${name === "error" ? "error" : "event"}":{"event_id":"e1","issue_id":"123",`
+        + `"title":"RangeError: bad","culprit":"save","level":"warning","project":1,"tags":[["environment","production"],["release","1.2"]],"user":{"email":"do-not-copy"},`
+        + `"exception":{"values":[{"type":"Cause","value":"first","stacktrace":{"frames":[${frame}{"filename":"old.js"}]}},`
+        + `{"type":"RangeError","value":"bad","stacktrace":{"frames":[${frame.repeat(i64(frames))}{"filename":"app.js","function":"save","lineno":3}]}}]}}}}`);
+}
+test(outcome(sentryEvent("error", "created", 1)) === "forward 200 /api/intake/bugs");
+test(sent(sentryEvent("error", "created", 1), "stack_trace") === "RangeError: bad\n  at save (app.js:3)\n  at call (lib.js:7)");
+test(sent(sentryEvent("error", "created", 1), "environment") === "production");
+test(sent(sentryEvent("error", "created", 1), "attributes/release") === "1.2");
+test(sent(sentryEvent("error", "created", 1), "severity") === "medium");
+test(sentryEvent("error", "created", 1).payload.includes("do-not-copy") === false);
+test(outcome(sentryEvent("event_alert", "triggered", 1)) === "forward 200 /api/intake/alerts");
+test(sent(sentryEvent("event_alert", "triggered", 1), "attributes/rule") === "Many errors");
+test(sent(sentryEvent("event_alert", "triggered", 1), "dedup_key") === "sentry:issue:123");
+test(sent(sentryEvent("event_alert", "triggered", 1), "status") === "triggered");
+test(sent(sentryEvent("error", "created", 1500), "stack_trace").split("\n").length === 41);
+test(sent(sentryEvent("error", "created", 1500), "stack_trace").startsWith("RangeError: bad\n  at save (app.js:3)") === true);
+function sentryMetric(action: string): Decision {
+    return post("sentry", "sentry-hook-resource: metric_alert", `{"action":"${action}","data":{"description_title":"Too many errors","description_text":"12 events","web_url":"https://example.sentry.io/a/1",`
+        + `"metric_alert":{"id":"77","title":"Sacred Marmot","projects":["app"],"alert_rule":{"name":"Errors","query":"level:error"}}}}`);
+}
+test(outcome(sentryMetric("critical")) === "forward 200 /api/intake/alerts");
+test(sent(sentryMetric("critical"), "severity") === "critical");
+test(sent(sentryMetric("warning"), "severity") === "medium");
+test(sent(sentryMetric("resolved"), "status") === "resolved");
+test(sent(sentryMetric("critical"), "title") === "Too many errors");
+test(sent(sentryMetric("critical"), "service") === "app");
+test(outcome(post("sentry", "sentry-hook-resource: comment", "{\"action\":\"created\",\"data\":{}}")) === "respond 200 unsupported_event");
+test(outcome(post("sentry", "sentry-hook-resource: issue", "{\"action\":\"created\",\"data\":{}}")) === "respond 400 invalid_payload");
+test(sent(post("sentry", "", "{\"id\":\"55\",\"project\":\"app\",\"level\":\"error\",\"culprit\":\"save\",\"url\":\"https://example.test/55\",\"event\":{\"title\":\"Oops\"}}"), "dedup_key") === "sentry:issue:55");
+
+test(outcome(post("sentry", "", "{\"action\":\"created\",\"data\":{\"error\":{\"title\":\"x\"}}}")) === "respond 400 missing_identifier");
+test(outcome(post("sentry", "sentry-hook-resource: metric_alert", "{\"action\":\"critical\",\"data\":{}}")) === "respond 400 invalid_payload");
+function sentryException(exception: string): Decision {
+    return post("sentry", "", `{"data":{"error":{"issue_id":"2","title":"x","exception":{"values":[${exception}]}}}}`);
+}
+test(sent(sentryException("{}"), "stack_trace") === "");
+test(sent(sentryException("{}"), "event") === "error");
+test(sent(sentryException("{\"type\":null,\"value\":\"bad\"}"), "stack_trace") === "Error: bad");
+test(sent(sentryException("{\"type\":\"T\",\"stacktrace\":{\"frames\":[{}]}}"), "stack_trace") === "T\n  at anonymous (unknown)");
+
+// Linear issues.
+function linear(action: string, priority: string, labels: string, extra: string): Decision {
+    const names = labels.split(",").filter(name => name !== "").map(name => `{"id":"l","name":${JSON.stringify(name)}}`).join(",");
+    return post("linear", "linear-event: Issue", `{"action":"${action}","type":"Issue","url":"https://linear.app/example/issue/ENG-7","createdAt":"2026-01-01T00:00:00Z","data":{"id":"uuid-7","identifier":"ENG-7",`
+        + `"title":"Save fails","description":"## Problem\nLost draft\n## Acceptance criteria\n- Kept","priority":${priority},"team":{"key":"ENG","name":"Engineering"},"labels":[${names}]${extra}`.replaceAll("\n", "\\n"));
+}
+test(outcome(linear("create", "3", "Bug", "}}")) === "forward 200 /api/intake/bugs");
+test(outcome(linear("create", "1", "Improvement", "}}")) === "forward 200 /api/intake/feature-requests");
+test(outcome(linear("create", "1", "", "}}")) === "forward 200 /api/intake/bugs");
+test(outcome(linear("create", "2", "docs", "}}")) === "forward 200 /api/intake/bugs");
+test(outcome(linear("create", "0", "", "}}")) === "forward 200 /api/intake/feature-requests");
+test(sent(linear("create", "1", "Bug", "}}"), "severity") === "critical");
+test(sent(linear("create", "4", "Bug", "}}"), "severity") === "low");
+test(sent(linear("create", "0", "Bug", "}}"), "severity") === "medium");
+test(sent(linear("create", "0", "", "}}"), "problem_statement") === "Lost draft");
+test(sent(linear("create", "0", "", "}}"), "acceptance_criteria") === "- Kept");
+test(sent(linear("create", "0", "", "}}"), "service") === "Engineering");
+test(sent(linear("create", "0", "", "}}"), "dedup_key") === "linear:uuid-7");
+test(sent(linear("create", "0", "", "}}"), "source_id") === "ENG-7");
+test(outcome(linear("update", "3", "Bug", "},\"updatedFrom\":{\"labelIds\":[]}}")) === "forward 200 /api/intake/bugs");
+test(outcome(linear("update", "3", "Bug", "},\"updatedFrom\":{\"description\":null}}")) === "forward 200 /api/intake/bugs");
+test(outcome(linear("update", "3", "Bug", "},\"updatedFrom\":{\"stateId\":\"x\"}}")) === "respond 200 no_relevant_change");
+test(outcome(linear("create", "3", "Bug", ",\"state\":{\"type\":\"completed\"}}}")) === "respond 200 closed_issue");
+test(outcome(linear("remove", "3", "Bug", "}}")) === "respond 200 unsupported_action");
+test(outcome(post("linear", "", "{\"action\":\"create\",\"type\":\"Comment\",\"data\":{\"id\":\"c\"}}")) === "respond 200 unsupported_event");
+
+test(outcome(post("linear", "", "{\"action\":\"create\",\"type\":\"Issue\",\"data\":null}")) === "respond 400 invalid_payload");
+test(outcome(post("linear", "", "{\"action\":\"create\",\"type\":\"Issue\",\"data\":{\"id\":\"u\"}}")) === "respond 400 missing_title");
+
+// Generic payloads.
+test(outcome(post("generic", "", "{\"title\":\"Disk full\",\"severity\":\"warn\",\"service\":\"DB\"}")) === "forward 200 /api/intake/alerts");
+test(sent(post("generic", "", "{\"title\":\"Disk full\",\"severity\":\"warn\",\"service\":\"DB\"}"), "severity") === "medium");
+test(sent(post("generic", "", "{\"title\":\"Disk full\",\"severity\":\"warn\",\"service\":\"DB\"}"), "dedup_key") === "generic:db:disk full");
+test(sent(post("generic", "", "{\"title\":\"Disk full\",\"dedup_key\":\"k\",\"id\":4}"), "dedup_key") === "generic:k");
+test(sent(post("generic", "", "{\"title\":\"Disk full\",\"id\":4,\"status\":\"OK\"}"), "dedup_key") === "generic:4");
+test(sent(post("generic", "", "{\"title\":\"Disk full\",\"id\":4,\"status\":\"OK\"}"), "status") === "resolved");
+test(outcome(post("generic", "", "{\"type\":\"bug\",\"title\":\"x\"}")) === "forward 200 /api/intake/bugs");
+test(outcome(post("generic", "", "{\"type\":\"feature-request\",\"title\":\"x\"}")) === "forward 200 /api/intake/feature-requests");
+test(outcome(post("generic", "", "{\"title\":\"x\",\"stack_trace\":\"at a\"}")) === "forward 200 /api/intake/bugs");
+test(outcome(post("generic", "", "{\"title\":\"x\",\"acceptance_criteria\":\"y\"}")) === "forward 200 /api/intake/feature-requests");
+test(outcome(post("generic", "", "{\"type\":\"invoice\",\"title\":\"x\"}")) === "respond 400 unsupported_type");
+test(outcome(post("generic", "", "{\"severity\":\"high\"}")) === "respond 400 missing_title");
+test(outcome(post("generic", "", "[]")) === "respond 400 invalid_payload");
+// Null, blank and empty fields do not choose an endpoint.
+test(["null", "\"\"", "\" \"", "[]"].every(empty => outcome(post("generic", "", `{"title":"x","stack_trace":${empty},"acceptance_criteria":${empty}}`)) === "forward 200 /api/intake/alerts") === true);
+test(outcome(post("generic", "", "{\"title\":\"x\",\"steps_to_reproduce\":[\"a\",\"b\"]}")) === "forward 200 /api/intake/bugs");
+test(sent(post("generic", "", "{\"title\":\"x\",\"steps_to_reproduce\":[\"a\",\"b\"]}"), "repro_steps") === "a\nb");
+test(sent(post("generic", "", "{\"title\":\"x\",\"acceptance_criteria\":[\"a\",2]}"), "acceptance_criteria") === "a\n2");
+test(sent(post("generic", "", "{\"title\":\"x\",\"id\":4,\"source\":\"datadog\"}"), "dedup_key") === "datadog:4");
+function awkward(): string {
+    return "{\"title\":\"q\\\"\\\\\\u0001\\n</x>\"}";
+}
+test(sent(post("generic", "", awkward()), "title") === read(pick(awkward(), "/title"), "/title"));
+test(sent(post("generic", "", awkward()), "title").endsWith("\n</x>") === true);
+function alertmanager(): Decision {
+    return post("generic", "", "{\"status\":\"firing\",\"groupKey\":\"{}:{alertname=\\\"Down\\\"}\",\"commonLabels\":{\"alertname\":\"Down\",\"severity\":\"critical\",\"job\":\"api\"},\"commonAnnotations\":{},\"alerts\":[{\"annotations\":{\"summary\":\"API is down\"},\"startsAt\":\"2026-01-01T00:00:00Z\"}]}");
+}
+test(sent(alertmanager(), "title") === "Down");
+test(sent(alertmanager(), "severity") === "critical");
+test(sent(alertmanager(), "service") === "api");
+test(sent(alertmanager(), "status") === "triggered");
+test(sent(alertmanager(), "dedup_key") === "generic:{}:{alertname=\"Down\"}");
+
+// Long values are cut before they are sent. Long keys that start alike stay different.
+test(shortKey("k".repeat(256)) === "k".repeat(256));
+test(shortKey("k".repeat(300) + "a") === shortKey("k".repeat(300) + "a"));
+test((shortKey("k".repeat(300) + "a") === shortKey("k".repeat(300) + "b")) === false);
+test((shortKey("é".repeat(40000)).length <= 256) === true);
+test(sent(post("generic", "", "{\"title\":\"x\",\"groupKey\":\"" + "k".repeat(300) + "\"}"), "dedup_key") === shortKey("generic:" + "k".repeat(300)));
+test(sent(post("generic", "", "{\"title\":\"" + "é".repeat(900) + "\"}"), "title").length === 256);
+test(sent(post("generic", "", "{\"title\":\"x\",\"description\":\"" + "y".repeat(9000) + "\"}"), "description").length === 4000);

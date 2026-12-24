@@ -1,0 +1,371 @@
+// Webhook payloads carry many undeclared fields, which JSON.parse rejects, and often more
+// than the 1,024 entries a map can hold. pick reads a document once and keeps the fields an
+// adapter asks for, keyed by JSON pointer. Skipped parts are still checked for structure.
+//
+// A wanted field is a pointer such as /issue/title. These words stand for list items.
+//   *     the first 50 items, stored by position
+//   tail  the final 40 items, stored by position
+//   last  only the final item, stored as "last"
+//
+// Text is stored after a leading quote. A list is "[" plus its size and an object is "{".
+// Numbers, booleans and null keep their JSON spelling. The key "broken" marks invalid JSON.
+
+import { Texts, from } from "./text.blasto";
+
+export function broken(): Map<string, string> {
+    const result = new Map<string, string>();
+    result.set("broken", "true");
+    return result;
+}
+
+/// Read one more character of a JSON number and return the part it belongs to.
+/// 1 start, 2 minus, 3 leading zero, 4 whole digits, 5 point, 6 fraction, 7 exponent mark,
+/// 8 exponent sign, 9 exponent digits. 0 means the text is not a number.
+export function numberPart(part: u32, code: u8): u32 {
+    if (code >= 48 && code <= 57) {
+        return match (part) {
+            1 | 2 => code === 48 ? 3 : 4,
+            4 => 4,
+            5 | 6 => 6,
+            7 | 8 | 9 => 9,
+            _ => 0,
+        };
+    }
+    return match (code) {
+        45 => part === 1 ? 2 : part === 7 ? 8 : 0,
+        43 => part === 7 ? 8 : 0,
+        46 => part === 3 || part === 4 ? 5 : 0,
+        69 | 101 => part === 3 || part === 4 || part === 6 ? 7 : 0,
+        _ => 0,
+    };
+}
+
+/// Say whether a token is a JSON number, boolean or null. The part is where its number ended.
+export function isLiteral(token: string, part: u32): boolean {
+    return [3, 4, 6, 9].includes(part) || ["true", "false", "null"].includes(token);
+}
+
+export function pick(json: string, wanted: string): Map<string, string> {
+    const raw = Bytes.fromString(json);
+    const found = new Map<string, string>();
+    const leaves = new Set<string>();
+    const parents = new Set<string>();
+    parents.add("");
+    for (const field of wanted.split(" ")) {
+        leaves.add(field);
+        const parts = field.split("/");
+        let parent = "";
+        for (const part of parts.slice(1, parts.length - 1)) {
+            parent = parent + "/" + part;
+            parents.add(parent);
+        }
+    }
+
+    // What may come next.
+    const value: u32 = 0;
+    const first_value: u32 = 1;
+    const first_name: u32 = 2;
+    const name: u32 = 3;
+    const colon: u32 = 4;
+    const comma: u32 = 5;
+    const done: u32 = 6;
+    let expect: u32 = 0;
+
+    // The open object or list, then the ones around it by depth.
+    // Only a followed container can hold wanted fields.
+    let depth: u32 = 0;
+    let is_list = false;
+    let count: u32 = 0;
+    let follow = true;
+    let path = "";
+    let pattern = "";
+    const lists: boolean[] = [];
+    const counts: u32[] = [];
+    const follows: boolean[] = [];
+    const paths: string[] = [];
+    const patterns: string[] = [];
+
+    // The current member or item.
+    let pointer = "";
+    let shape = "";
+    let keep = false;
+    let descend = false;
+
+    let in_string = false;
+    let in_literal = false;
+    let part: u32 = 0;
+    let escaped = false;
+    let hex_left: u32 = 0;
+    let has_escape = false;
+    let long = false;
+    let short_text: u8[] = [];
+    let start: u32 = 0;
+    let position: u32 = 0;
+
+    for (const code of raw) {
+        position++;
+        if (in_string) {
+            const naming = expect === name || expect === first_name;
+            if (escaped) {
+                // One of " / \ b f n r t, or u and four hex digits.
+                if (code === 117) {
+                    hex_left = 4;
+                } else if (!(code === 34 || code === 47 || code === 92 || code === 98 || code === 102 || code === 110 || code === 114 || code === 116)) {
+                    return broken();
+                }
+                escaped = false;
+            } else if (hex_left > 0) {
+                if (!((code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102))) {
+                    return broken();
+                }
+                hex_left--;
+            } else if (code === 92) {
+                escaped = true;
+                has_escape = true;
+            } else if (code < 32) {
+                return broken();
+            } else if (code === 34) {
+                in_string = false;
+                if (naming) {
+                    expect = colon;
+                    keep = false;
+                    descend = false;
+                    if (follow && !has_escape && !long) {
+                        const member = "/" + (Bytes.toString(Bytes.from(short_text)) ?? "");
+                        pointer = path + member;
+                        shape = pattern + member;
+                        keep = leaves.has(shape);
+                        descend = parents.has(shape);
+                    }
+                } else {
+                    expect = depth === 0 ? done : comma;
+                    if (keep) {
+                        let text = Bytes.toString(raw.slice(start, position - 1)) ?? "";
+                        if (has_escape) {
+                            if (const decoded: string[] = JSON.parse("[\"" + text + "\"]")) {
+                                text = decoded[0] ?? "";
+                            } else {
+                                return broken();
+                            }
+                        }
+                        found.set(pointer, "\"" + text);
+                    }
+                }
+            } else if (naming && follow) {
+                if (short_text.length < 100) {
+                    short_text.push(code);
+                } else {
+                    long = true;
+                }
+            }
+            continue;
+        }
+
+        const space = code === 32 || code === 10 || code === 13 || code === 9;
+        const closes = code === 93 || code === 125;
+        if (in_literal) {
+            if (!space && !closes && code !== 44) {
+                if (short_text.length >= 100) {
+                    return broken();
+                }
+                short_text.push(code);
+                part = numberPart(part, code);
+                continue;
+            }
+            const token = Bytes.toString(Bytes.from(short_text)) ?? "";
+            if (!isLiteral(token, part)) {
+                return broken();
+            }
+            if (keep) {
+                found.set(pointer, token);
+            }
+            in_literal = false;
+            expect = depth === 0 ? done : comma;
+        }
+        if (space) {
+            continue;
+        }
+        if (expect === done) {
+            return broken();
+        }
+
+        if (closes) {
+            const fits = is_list ? code === 93 && (expect === comma || expect === first_value)
+                : code === 125 && (expect === comma || expect === first_name);
+            if (depth === 0 || !fits) {
+                return broken();
+            }
+            if (is_list && follow) {
+                found.set(path, "[" + count.toString());
+            }
+            depth--;
+            is_list = lists[depth];
+            count = counts[depth];
+            follow = follows[depth];
+            path = paths[depth];
+            pattern = patterns[depth];
+            expect = depth === 0 ? done : comma;
+            continue;
+        }
+        if (expect === comma) {
+            if (code !== 44) {
+                return broken();
+            }
+            expect = is_list ? value : name;
+            continue;
+        }
+        if (expect === colon) {
+            if (code !== 58) {
+                return broken();
+            }
+            expect = value;
+            continue;
+        }
+        if (expect === name || expect === first_name) {
+            if (code !== 34) {
+                return broken();
+            }
+            in_string = true;
+            has_escape = false;
+            long = false;
+            short_text = short_text.slice(0, 0);
+            continue;
+        }
+
+        // A value starts here. Members got their pointer from their name.
+        if (depth === 0) {
+            keep = false;
+            descend = true;
+        } else if (is_list) {
+            keep = false;
+            descend = false;
+            if (follow) {
+                let gone = "";
+                if (parents.has(pattern + "/last") || leaves.has(pattern + "/last")) {
+                    pointer = path + "/last";
+                    shape = pattern + "/last";
+                    gone = count > 0 ? pointer : "";
+                } else if (parents.has(pattern + "/tail") || leaves.has(pattern + "/tail")) {
+                    pointer = path + "/" + count.toString();
+                    shape = pattern + "/tail";
+                    gone = count >= 40 ? path + "/" + (count - 40).toString() : "";
+                } else {
+                    pointer = path + "/" + count.toString();
+                    shape = count < 50 ? pattern + "/*" : "beyond";
+                }
+                keep = leaves.has(shape);
+                descend = parents.has(shape);
+                if (gone !== "") {
+                    for (const old of found.keys()) {
+                        if (old === gone || old.startsWith(gone + "/")) {
+                            found.delete(old);
+                        }
+                    }
+                }
+            }
+            count++;
+        }
+        if (code === 34) {
+            in_string = true;
+            has_escape = false;
+            start = position;
+        } else if (code === 123 || code === 91) {
+            if (depth >= 64) {
+                return broken();
+            }
+            if (depth < lists.length) {
+                lists[depth] = is_list;
+                counts[depth] = count;
+                follows[depth] = follow;
+                paths[depth] = path;
+                patterns[depth] = pattern;
+            } else {
+                lists.push(is_list);
+                counts.push(count);
+                follows.push(follow);
+                paths.push(path);
+                patterns.push(pattern);
+            }
+            if (keep || descend) {
+                found.set(pointer, code === 91 ? "[0" : "{");
+            }
+            depth++;
+            is_list = code === 91;
+            count = 0;
+            follow = descend;
+            if (follow) {
+                path = pointer;
+                pattern = shape;
+            }
+            expect = is_list ? first_value : first_name;
+        } else {
+            in_literal = true;
+            short_text = short_text.slice(0, 0);
+            short_text.push(code);
+            part = numberPart(1, code);
+        }
+    }
+    if (in_literal && depth === 0 && isLiteral(Bytes.toString(Bytes.from(short_text)) ?? "", part)) {
+        return found;
+    }
+    if (in_literal || in_string || expect !== done) {
+        return broken();
+    }
+    return found;
+}
+
+export function isObject(data: Map<string, string>, pointer: string): boolean {
+    return (data.get(pointer) ?? "") === "{";
+}
+
+/// Say whether a field holds something. Missing, null, blank and empty list values do not.
+export function isPresent(data: Map<string, string>, pointer: string): boolean {
+    const value = data.get(pointer) ?? "";
+    return !["", "null", "[0"].includes(value) && (!value.startsWith("\"") || read(data, pointer) !== "");
+}
+
+/// Count the items of a list. Anything else has none.
+export function size(data: Map<string, string>, pointer: string): u32 {
+    const value = data.get(pointer) ?? "";
+    if (!value.startsWith("[")) {
+        return 0;
+    }
+    if (const count = u32(value.stripPrefix("["))) {
+        return count;
+    } else {
+        return 0;
+    }
+}
+
+/// Read text, a number or a boolean as trimmed text. Everything else is empty.
+export function read(data: Map<string, string>, pointer: string): string {
+    const value = data.get(pointer) ?? "";
+    if (value.startsWith("\"")) {
+        return from(value, 1).trim();
+    }
+    return value === "null" || value.startsWith("{") || value.startsWith("[") ? "" : value;
+}
+
+/// Read the first pointer that holds a value.
+export function readAny(data: Map<string, string>, pointers: string[]): string {
+    for (const pointer of pointers) {
+        const value = read(data, pointer);
+        if (value !== "") {
+            return value;
+        }
+    }
+    return "";
+}
+
+/// Read one member of the first 50 objects in a list, or the items themselves when they are text.
+export function readEach(data: Map<string, string>, list: string, member: string): Texts {
+    const values: string[] = [];
+    for (let i: u32 = 0; i < size(data, list) && i < 50; i++) {
+        const item = list + "/" + i.toString();
+        const value = readAny(data, [item + "/" + member, item]);
+        if (value !== "") {
+            values.push(value);
+        }
+    }
+    return { items: values };
+}

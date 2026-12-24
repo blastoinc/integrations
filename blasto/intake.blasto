@@ -1,0 +1,111 @@
+import { Texts, clip, shortKey } from "./text.blasto";
+
+/// What the host does next. The action is respond or forward.
+/// A forward sends payload to target_path and answers with status and response when Core accepts it.
+export interface Decision {
+    action: string;
+    status: u32;
+    allow: string;
+    response: string;
+    target_path: string;
+    payload: string;
+}
+
+/// Answer the webhook sender without calling Blasto Core.
+export function respond(status: u32, response: string): Decision {
+    return { action: "respond", status: status, allow: "", response: response, target_path: "", payload: "" };
+}
+
+export function reject(status: u32, error: string): Decision {
+    return respond(status, `{"ok":false,"error":${JSON.stringify(error)}}`);
+}
+
+/// Accept an event that needs no report, so the sender does not retry it.
+export function ignore(reason: string): Decision {
+    return respond(200, `{"ok":true,"forwarded":false,"reason":${JSON.stringify(reason)}}`);
+}
+
+/// Name the Blasto Core endpoint for a kind of report. Empty text means the kind is unknown.
+export function targetPath(kind: string): string {
+    const endpoint = match (kind) {
+        "alert" => "POST /api/intake/alerts",
+        "bug" => "POST /api/intake/bugs",
+        "feature_request" => "POST /api/intake/feature-requests",
+        _ => "",
+    };
+    return endpoint.stripPrefix("POST ");
+}
+
+/// List the fields each endpoint receives. Fields outside this list are never sent.
+export function fieldsFor(kind: string): Texts {
+    const common = "source event title description severity service environment repo dedup_key source_id source_url occurred_at ";
+    const extra = match (kind) {
+        "alert" => "status summary incident_id stack_trace exception_class",
+        "bug" => "severity_hint app route exception_class stack_trace repro_steps expected_behavior user_id",
+        _ => "problem_statement expected_behavior acceptance_criteria target_module route user_id",
+    };
+    return { items: (common + extra).split(" ") };
+}
+
+/// Limit the characters sent in one field.
+export function fieldLimit(name: string): u32 {
+    return match (name) {
+        "title" | "summary" => 256,
+        "description" | "problem_statement" => 4000,
+        "stack_trace" => 8000,
+        "repro_steps" | "expected_behavior" | "acceptance_criteria" | "source_url" => 2000,
+        _ => 256,
+    };
+}
+
+/// Write the JSON payload. Empty fields are left out. "attributes." entries become one object.
+export function payloadFor(kind: string, report: Map<string, string>): string {
+    const members: string[] = [];
+    const fields = fieldsFor(kind);
+    for (const name of fields.items) {
+        const text = (report.get(name) ?? "").trim();
+        const value = name === "dedup_key" ? shortKey(text) : clip(text, fieldLimit(name));
+        if (value !== "") {
+            members.push(JSON.stringify(name) + ":" + JSON.stringify(value));
+        }
+    }
+    const attributes: string[] = [];
+    for (const [name, value] of report) {
+        if (name.startsWith("attributes.") && value.trim() !== "") {
+            attributes.push(JSON.stringify(name.stripPrefix("attributes.")) + ":" + JSON.stringify(clip(value.trim(), 256)));
+        }
+    }
+    if (attributes.length > 0) {
+        members.push(`"attributes":{${attributes.join(",")}}`);
+    }
+    return "{" + members.join(",") + "}";
+}
+
+/// Validate a report, fill the fields every endpoint needs and choose its target.
+export function submitWith(kind: string, report: Map<string, string>, response: string): Decision {
+    const title = (report.get("title") ?? "").trim();
+    const target = targetPath(kind);
+    if (target === "") {
+        return reject(400, "unsupported_type");
+    }
+    if (title === "") {
+        return reject(400, "missing_title");
+    }
+    if ((report.get("dedup_key") ?? "").trim() === "") {
+        return reject(400, "missing_identifier");
+    }
+    const complete = new Map<string, string>();
+    for (const [name, value] of report) {
+        complete.set(name, value);
+    }
+    if ((report.get("description") ?? "").trim() === "") {
+        complete.set("description", title);
+    }
+    complete.set("summary", title);
+    complete.set("severity_hint", report.get("severity") ?? "");
+    return { action: "forward", status: 200, allow: "", response: response, target_path: target, payload: payloadFor(kind, complete) };
+}
+
+export function submit(kind: string, report: Map<string, string>): Decision {
+    return submitWith(kind, report, `{"ok":true,"forwarded":true,"target":${JSON.stringify(targetPath(kind))}}`);
+}

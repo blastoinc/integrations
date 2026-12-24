@@ -1,0 +1,58 @@
+/// Map one provider word to critical, high, medium, low or info. Unknown words give empty text.
+export function severityOf(word: string): string {
+    return match (word.trim().toLowerCase()) {
+        "critical" | "fatal" | "emergency" | "emerg" | "urgent" | "blocker" | "page" => "critical",
+        "p0" | "p1" | "sev0" | "sev1" | "sev-0" | "sev-1" => "critical",
+        "high" | "error" | "err" | "major" | "p2" | "sev2" | "sev-2" => "high",
+        "medium" | "moderate" | "warning" | "warn" | "normal" | "p3" | "sev3" | "sev-3" => "medium",
+        "low" | "minor" | "p4" | "sev4" | "sev-4" => "low",
+        "info" | "informational" | "information" | "notice" | "note" | "debug" | "none" | "p5" | "sev5" | "sev-5" => "info",
+        _ => "",
+    };
+}
+
+/// Normalize a severity and use the fallback for a missing or unknown word.
+export function severityOr(word: string, fallback: string): string {
+    const known = severityOf(word);
+    return known === "" ? fallback : known;
+}
+
+export function severityRank(severity: string): u32 {
+    return match (severity) {
+        "critical" => 5,
+        "high" => 4,
+        "medium" => 3,
+        "low" => 2,
+        "info" => 1,
+        _ => 0,
+    };
+}
+
+/// Read the last part of a scoped label, such as high in "severity: high" or priority/high.
+export function labelWord(label: string): string {
+    return (label.slice(0, 200).replaceAll("/", ":").split(":").at(-1) ?? "").trim().toLowerCase();
+}
+
+/// Find the most severe label, such as P1, "severity: high" or priority/critical.
+export function severityFromLabels(labels: string[]): string {
+    let worst = "";
+    for (const label of labels) {
+        const severity = severityOf(labelWord(label));
+        if (severityRank(severity) > severityRank(worst)) {
+            worst = severity;
+        }
+    }
+    return worst;
+}
+
+/// Choose bug or feature_request from label or type names. Bug wins. Empty text means neither.
+export function kindFromLabels(labels: string[]): string {
+    const words = labels.map(label => labelWord(label).replaceAll(" ", "-").replaceAll("_", "-"));
+    if (words.some(word => ["bug", "defect", "regression", "crash", "incident"].includes(word))) {
+        return "bug";
+    }
+    if (words.some(word => ["feature", "feature-request", "enhancement", "improvement", "idea"].includes(word))) {
+        return "feature_request";
+    }
+    return "";
+}

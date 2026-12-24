@@ -1,0 +1,217 @@
+import { Decision, ignore, reject, submit } from "./intake.blasto";
+import { isObject, read, readAny, readEach } from "./json.blasto";
+import { kindFromLabels, severityFromLabels, severityOf, severityOr } from "./severity.blasto";
+import { firstOf, section, sections } from "./text.blasto";
+
+/// Name the payload fields this adapter reads.
+export function githubFields(): string {
+    return "/repository/full_name /repository/name /issue/number /issue/state /issue/type/name /issue/title /label/name "
+        + "/issue/body /issue/html_url /issue/created_at /issue/user/id /workflow_run/conclusion /workflow_run/name "
+        + "/workflow/name /workflow_run/head_branch /repository/default_branch /workflow_run/workflow_id /workflow/id "
+        + "/workflow_run/display_title /workflow_run/id /workflow_run/html_url /workflow_run/updated_at "
+        + "/workflow_run/head_sha /deployment_status/state /deployment/environment /deployment_status/environment "
+        + "/deployment_status/description /deployment/id /deployment_status/log_url /deployment_status/target_url "
+        + "/deployment_status/created_at /deployment/sha /alert/number /alert/security_advisory/summary "
+        + "/alert/rule/description /alert/rule/name /alert/rule/id /alert/security_advisory/severity "
+        + "/alert/security_vulnerability/severity /alert/rule/security_severity_level /alert/rule/severity "
+        + "/alert/secret_type_display_name /alert/secret_type /alert/security_advisory/description "
+        + "/alert/most_recent_instance/message/text /alert/html_url /alert/updated_at /alert/created_at "
+        + "/alert/dependency/package/name /alert/security_advisory/ghsa_id /alert/dependency/manifest_path "
+        + "/alert/most_recent_instance/location/path /action /issue/labels/* /issue/labels/*/name";
+}
+
+/// Start a report with the fields every GitHub event shares.
+export function githubReport(data: Map<string, string>, event: string, key: string): Map<string, string> {
+    const repo = read(data, "/repository/full_name");
+    const report = new Map<string, string>();
+    report.set("source", "github");
+    report.set("event", event);
+    report.set("repo", repo);
+    report.set("service", read(data, "/repository/name"));
+    report.set("dedup_key", `github:${repo}${key}`);
+    return report;
+}
+
+/// Read the kind from a title such as "[Bug] Save fails" or "feature: dark mode".
+export function kindFromTitle(title: string): string {
+    const text = title.trim().toLowerCase();
+    if (["[bug]", "bug:", "bug("].some(prefix => text.startsWith(prefix))) {
+        return "bug";
+    }
+    if (["[feature]", "[feature request]", "feature:", "feature request:", "feat:", "[enhancement]"].some(prefix => text.startsWith(prefix))) {
+        return "feature_request";
+    }
+    return "";
+}
+
+export function issue(data: Map<string, string>, action: string): Decision {
+    if (!isObject(data, "/issue") || read(data, "/issue/number") === "") {
+        return reject(400, "invalid_payload");
+    }
+    const names = readEach(data, "/issue/labels", "name");
+    const labels = names.items.map(name => name.toLowerCase());
+    if (labels.some(label => ["wontfix", "duplicate", "invalid", "spam"].includes(label))) {
+        return ignore("blocked_label");
+    }
+    if (read(data, "/issue/state") === "closed") {
+        return ignore("closed_issue");
+    }
+    const labeled_kind = kindFromLabels(labels);
+    const type_name = read(data, "/issue/type/name");
+    const title = read(data, "/issue/title");
+    let kind = labeled_kind;
+    if (action === "labeled") {
+        // Only a newly added type label reports the issue. Other labels change nothing.
+        if (kindFromLabels([read(data, "/label/name")]) === "") {
+            return ignore("not_a_type_label");
+        }
+    } else if (action === "opened" && labeled_kind !== "") {
+        // GitHub sends a labeled event for each label of a new issue, so wait for that one.
+        return ignore("awaiting_labeled_event");
+    } else if (action !== "opened" && action !== "reopened") {
+        return ignore("unsupported_action");
+    }
+    if (kind === "") {
+        kind = kindFromLabels([type_name]);
+    }
+    if (kind === "") {
+        kind = kindFromTitle(title);
+    }
+    if (kind === "") {
+        return ignore("untyped_issue");
+    }
+
+    const body = read(data, "/issue/body");
+    const number = read(data, "/issue/number");
+    const report = githubReport(data, "issues." + action, "#" + number);
+    report.set("title", title);
+    report.set("description", body);
+    report.set("source_id", number);
+    report.set("source_url", read(data, "/issue/html_url"));
+    report.set("occurred_at", read(data, "/issue/created_at"));
+    const author = read(data, "/issue/user/id");
+    report.set("user_id", author === "" ? "" : "github:" + author);
+    const answers = sections(body);
+    // Anyone can type in the form, so its answer never replaces the real repository.
+    report.set("attributes.reported_repo", section(answers, ["product / repository", "target repository / product"]));
+    report.set("severity", severityOr(firstOf([severityFromLabels(labels), severityOf(section(answers, ["severity"]))]), "medium"));
+    report.set("environment", section(answers, ["environment / version", "environment"]));
+    report.set("expected_behavior", section(answers, ["expected behavior", "expected behaviour", "desired outcome"]));
+    report.set("repro_steps", section(answers, ["reproduction steps", "steps to reproduce", "to reproduce"]));
+    report.set("stack_trace", section(answers, ["stack trace", "stacktrace", "traceback"]));
+    report.set("problem_statement", section(answers, ["problem statement", "problem"]));
+    report.set("acceptance_criteria", section(answers, ["acceptance criteria"]));
+    report.set("attributes.labels", names.items.join(", "));
+    return submit(kind, report);
+}
+
+export function workflowRun(data: Map<string, string>, action: string): Decision {
+    const conclusion = read(data, "/workflow_run/conclusion");
+    if (action !== "completed" || !["failure", "timed_out", "startup_failure"].includes(conclusion)) {
+        return ignore("no_failure");
+    }
+    const id = readAny(data, ["/workflow_run/workflow_id", "/workflow/id"]);
+    if (id === "") {
+        return reject(400, "invalid_payload");
+    }
+    const name = firstOf([read(data, "/workflow_run/name"), read(data, "/workflow/name"), id]);
+    const branch = read(data, "/workflow_run/head_branch");
+    // GitHub sends no branch for some runs, such as those started from a deleted fork.
+    const where = branch === "" ? "" : " on " + branch;
+    const main_branch = branch !== "" && branch === read(data, "/repository/default_branch");
+    const report = githubReport(data, "workflow_run." + conclusion,
+        `:workflow:${id}:${branch}`);
+    report.set("title", `Workflow ${name} failed${where}`);
+    report.set("description", `${name} ended with ${conclusion}${where}. ${read(data, "/workflow_run/display_title")}`);
+    report.set("status", "triggered");
+    report.set("severity", main_branch ? "high" : "medium");
+    report.set("source_id", read(data, "/workflow_run/id"));
+    report.set("source_url", read(data, "/workflow_run/html_url"));
+    report.set("occurred_at", read(data, "/workflow_run/updated_at"));
+    report.set("attributes.branch", branch);
+    report.set("attributes.commit", read(data, "/workflow_run/head_sha"));
+    report.set("attributes.conclusion", conclusion);
+    return submit("alert", report);
+}
+
+export function deploymentStatus(data: Map<string, string>): Decision {
+    const state = read(data, "/deployment_status/state");
+    if (state !== "failure" && state !== "error") {
+        return ignore("no_failure");
+    }
+    const place = readAny(data, ["/deployment/environment", "/deployment_status/environment"]);
+    if (place === "") {
+        return reject(400, "invalid_payload");
+    }
+    const report = githubReport(data, "deployment_status." + state, ":deployment:" + place);
+    report.set("title", `Deployment to ${place} failed`);
+    report.set("description", read(data, "/deployment_status/description"));
+    report.set("status", "triggered");
+    report.set("severity", place.toLowerCase().startsWith("prod") ? "critical" : "high");
+    report.set("environment", place);
+    report.set("source_id", read(data, "/deployment/id"));
+    report.set("source_url", readAny(data, ["/deployment_status/log_url", "/deployment_status/target_url"]));
+    report.set("occurred_at", read(data, "/deployment_status/created_at"));
+    report.set("attributes.commit", read(data, "/deployment/sha"));
+    return submit("alert", report);
+}
+
+/// Handle dependabot_alert, code_scanning_alert and secret_scanning_alert.
+/// A leaked secret value is never read, only the name of its type.
+export function securityAlert(data: Map<string, string>, event: string, action: string): Decision {
+    const status = match (action) {
+        "created" | "publicly_leaked" => "triggered",
+        "reopened" | "auto_reopened" | "reintroduced" | "reopened_by_user" => "triggered",
+        "fixed" | "dismissed" | "auto_dismissed" | "resolved" | "closed_by_user" | "withdrawn" => "resolved",
+        _ => "",
+    };
+    if (status === "") {
+        return ignore("unsupported_action");
+    }
+    const number = read(data, "/alert/number");
+    if (number === "") {
+        return reject(400, "invalid_payload");
+    }
+    const report = githubReport(data, event + "." + action, `:${event}:${number}`);
+    let title = readAny(data, ["/alert/security_advisory/summary", "/alert/rule/description", "/alert/rule/name", "/alert/rule/id"]);
+    let severity = severityOr(readAny(data, ["/alert/security_advisory/severity", "/alert/security_vulnerability/severity",
+        "/alert/rule/security_severity_level", "/alert/rule/severity"]), "high");
+    if (event === "secret_scanning_alert") {
+        title = "Secret detected: " + firstOf([read(data, "/alert/secret_type_display_name"), read(data, "/alert/secret_type"), "unknown type"]);
+        severity = "critical";
+    }
+    report.set("title", title);
+    report.set("description", readAny(data, ["/alert/security_advisory/description", "/alert/most_recent_instance/message/text"]));
+    report.set("status", status);
+    report.set("severity", severity);
+    report.set("source_id", number);
+    report.set("source_url", read(data, "/alert/html_url"));
+    report.set("occurred_at", readAny(data, ["/alert/updated_at", "/alert/created_at"]));
+    report.set("attributes.package", read(data, "/alert/dependency/package/name"));
+    report.set("attributes.advisory", read(data, "/alert/security_advisory/ghsa_id"));
+    report.set("attributes.path", readAny(data, ["/alert/dependency/manifest_path", "/alert/most_recent_instance/location/path"]));
+    return submit("alert", report);
+}
+
+/// Route one GitHub event by its X-GitHub-Event header.
+export function fromGithub(data: Map<string, string>, event: string): Decision {
+    if (event === "") {
+        return reject(400, "missing_event_header");
+    }
+    if (event === "ping") {
+        return ignore("ping");
+    }
+    if (!["issues", "workflow_run", "deployment_status", "dependabot_alert", "code_scanning_alert", "secret_scanning_alert"].includes(event)) {
+        return ignore("unsupported_event");
+    }
+    if (read(data, "/repository/full_name") === "") {
+        return reject(400, "invalid_payload");
+    }
+    const action = read(data, "/action");
+    return match (event) {
+        "issues" => issue(data, action),
+        "workflow_run" => workflowRun(data, action),
+        "deployment_status" => deploymentStatus(data),
+        _ => securityAlert(data, event, action),
+    };
+}

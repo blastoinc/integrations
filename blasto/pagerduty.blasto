@@ -1,0 +1,62 @@
+import { Decision, ignore, reject, submit } from "./intake.blasto";
+import { isObject, read, readAny } from "./json.blasto";
+import { severityOf, severityOr } from "./severity.blasto";
+import { firstOf } from "./text.blasto";
+
+/// Name the payload fields this adapter reads.
+export function pagerdutyFields(): string {
+    return "/event/event_type /event/data/id /event/data/status /event/data/priority/summary /event/data/priority/name "
+        + "/event/data/urgency /event/data/title /event/data/summary /event/data/service/summary /event/data/service/id "
+        + "/event/data/html_url /event/occurred_at /event/data/incident_key /event/data/number "
+        + "/event/data/escalation_policy/summary";
+}
+
+/// Choose the alert status for an incident event. Empty text means the event is not forwarded.
+export function incidentStatus(event_type: string): string {
+    return match (event_type) {
+        "incident.triggered" | "incident.reopened" | "incident.escalated" => "triggered",
+        "incident.unacknowledged" | "incident.priority_updated" => "triggered",
+        "incident.acknowledged" => "acknowledged",
+        "incident.resolved" => "resolved",
+        _ => "",
+    };
+}
+
+/// Map one PagerDuty V3 incident event to an alert. Priority wins over urgency.
+export function fromPagerduty(data: Map<string, string>): Decision {
+    const event_type = read(data, "/event/event_type");
+    if (event_type === "") {
+        return reject(400, "invalid_payload");
+    }
+    let status = incidentStatus(event_type);
+    if (status === "") {
+        return ignore("unsupported_event");
+    }
+    const incident = read(data, "/event/data/id");
+    if (!isObject(data, "/event/data") || incident === "") {
+        return reject(400, "invalid_payload");
+    }
+    // A priority change keeps the status the incident already has.
+    if (event_type === "incident.priority_updated") {
+        status = firstOf([read(data, "/event/data/status"), status]);
+    }
+    const priority = readAny(data, ["/event/data/priority/summary", "/event/data/priority/name"]);
+    const urgency = read(data, "/event/data/urgency");
+    const report = new Map<string, string>();
+    report.set("source", "pagerduty");
+    report.set("event", event_type);
+    report.set("title", readAny(data, ["/event/data/title", "/event/data/summary"]));
+    report.set("status", status);
+    report.set("severity", severityOr(firstOf([severityOf(priority), severityOf(urgency)]), "high"));
+    report.set("service", readAny(data, ["/event/data/service/summary", "/event/data/service/id"]));
+    report.set("incident_id", incident);
+    report.set("source_id", incident);
+    report.set("source_url", read(data, "/event/data/html_url"));
+    report.set("occurred_at", read(data, "/event/occurred_at"));
+    report.set("dedup_key", "pagerduty:" + firstOf([read(data, "/event/data/incident_key"), incident]));
+    report.set("attributes.incident_number", read(data, "/event/data/number"));
+    report.set("attributes.priority", priority);
+    report.set("attributes.urgency", urgency);
+    report.set("attributes.escalation_policy", read(data, "/event/data/escalation_policy/summary"));
+    return submit("alert", report);
+}

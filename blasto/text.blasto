@@ -1,0 +1,100 @@
+/// Helpers cannot return a bare array, so lists travel in this record.
+export interface Texts { items: string[]; }
+
+/// Read from a position to the end.
+export function from(text: string, start: u32): string {
+    return text.slice(i64(start), i64(text.length));
+}
+
+/// Read up to the first separator, or everything when it is absent.
+export function before(text: string, separator: string): string {
+    return text.slice(0, i64(text.indexOf(separator) ?? text.length));
+}
+
+/// Read what follows the first separator, or nothing when it is absent.
+export function after(text: string, separator: string): string {
+    if (const position = text.indexOf(separator)) {
+        return from(text, position + separator.length);
+    } else {
+        return "";
+    }
+}
+
+/// Keep at most this many characters.
+export function clip(text: string, limit: u32): string {
+    return text.slice(0, i64(limit));
+}
+
+/// Shorten an identifier to 256 characters. A fingerprint of the whole text replaces the end of a
+/// long one, so two long keys that start alike stay different. It is not a security hash.
+export function shortKey(text: string): string {
+    if (text.length <= 256) {
+        return text;
+    }
+    let first: u64 = 7;
+    let second: u64 = 11;
+    for (const code of Bytes.fromString(clip(text, 30000))) {
+        first = (first * 257 + u64(code)) % 2147483647;
+        second = (second * 65599 + u64(code)) % 2147483629;
+    }
+    return `${clip(text, 230)}~${first.toString()}~${second.toString()}`;
+}
+
+/// Pick the first text that is not blank.
+export function firstOf(values: string[]): string {
+    return (values.find(value => value.trim() !== "") ?? "").trim();
+}
+
+/// Read one "name: value" line from the few headers the host passes in.
+export function header(headers: string, name: string): string {
+    for (const line of headers.split("\n")) {
+        if (before(line, ":").trim().toLowerCase() === name) {
+            return after(line, ":").trim();
+        }
+    }
+    return "";
+}
+
+/// Read the answers under Markdown headings by lowercase name. The first of two equal headings wins.
+/// This walks the text in place because a list holds at most 1,024 lines.
+export function sections(body: string): Map<string, string> {
+    const found = new Map<string, string>();
+    const raw = Bytes.fromString(clip(body, 30000) + "\n#\n");
+    let heading = "";
+    let answer = "";
+    let fenced = false;
+    let start: u32 = 0;
+    let position: u32 = 0;
+    for (const code of raw) {
+        position++;
+        if (code !== 10) {
+            continue;
+        }
+        const line = (Bytes.toString(raw.slice(start, position - 1)) ?? "").stripSuffix("\r");
+        start = position;
+        if (line.startsWith("```")) {
+            fenced = !fenced;
+        }
+        if (line.startsWith("#") && (!fenced || position === raw.length)) {
+            if (heading !== "" && !found.has(heading) && found.size < 100) {
+                found.set(heading, answer.trim() === "_No response_" ? "" : answer.trim());
+            }
+            heading = line.replaceAll("#", "").trim().toLowerCase().stripSuffix(":");
+            answer = "";
+        } else if (heading !== "") {
+            answer = answer + line + "\n";
+        }
+    }
+    return found;
+}
+
+/// Read the first section that has an answer.
+export function section(answers: Map<string, string>, names: string[]): string {
+    for (const name of names) {
+        const answer = answers.get(name) ?? "";
+        if (answer !== "") {
+            return answer;
+        }
+    }
+    return "";
+}

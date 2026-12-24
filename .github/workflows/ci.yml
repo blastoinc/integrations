@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Blasto
+        env:
+          RELEASE: https://github.com/blastoinc/blasto/releases/download/v0.7.0
+          ARCHIVE: blasto-0.7.0-linux-x64.tar.gz
+        run: |
+          mkdir "$RUNNER_TEMP/blasto"
+          cd "$RUNNER_TEMP/blasto"
+          curl --fail --silent --show-error --location --retry 3 --remote-name-all "$RELEASE/$ARCHIVE" "$RELEASE/SHA256SUMS"
+          grep --fixed-strings "  $ARCHIVE" SHA256SUMS > archive.sha256
+          sha256sum --check --strict archive.sha256
+          tar -xzf "$ARCHIVE" blasto
+          echo "$RUNNER_TEMP/blasto" >> "$GITHUB_PATH"
+          rustup target add wasm32-wasip1
+      - name: Check and test Blasto code
+        run: |
+          blasto check blasto/main.blasto
+          blasto test blasto/main.blasto
+          blasto test blasto/main.blasto --target wasm32-wasip1
+      - name: Verify the compiled program matches its recorded sources
+        run: LC_ALL=C sha256sum blasto/*.blasto generated/blasto/program.wasm | diff generated/blasto/SHA256SUMS -
+      - name: Test the host and compiled program
+        run: node --test tests/*.test.mjs
+      - name: Build native and WebAssembly programs from source
+        run: |
+          blasto build blasto/main.blasto --release -o "$RUNNER_TEMP/blasto-integrations"
+          "$RUNNER_TEMP/blasto-integrations" GET /health "" < /dev/null | grep --fixed-strings 'blasto-integrations'
+          blasto build blasto/main.blasto --target wasm32-wasip1 --release -o "$RUNNER_TEMP/program.wasm"
+      - name: Install YAML parser
+        run: python3 -m pip install PyYAML==6.0.3
+      - name: Validate JSON, BlastoSpec, TOML and YAML and reject em dashes in all files
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          import yaml
+
+          names = subprocess.run(["git", "ls-files", "-z"], check=True, capture_output=True, text=True).stdout
+          for path in map(Path, filter(None, names.split("\0"))):
+              data = path.read_bytes()
+              if "\u2014".encode() in data or "\u2014" in str(path):
+                  raise SystemExit(f"Em dash found in {path}")
+              suffix = path.suffix.lower()
+              if suffix in {".json", ".blastospec"}:
+                  spec = json.loads(data)
+                  if suffix == ".blastospec" and spec.get("version") != 5:
+                      raise SystemExit(f"{path} must use BlastoSpec version 5")
+              elif suffix == ".toml":
+                  tomllib.loads(data.decode())
+              elif suffix in {".yml", ".yaml"}:
+                  list(yaml.safe_load_all(data))
+              else:
+                  continue
+              print(f"Checked {path}")
+          PY
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the Dockerfile
+        run: docker build --check .
+      - name: Build the image
+        run: docker build --tag blasto-integrations:ci .
+      - name: Start the image and wait for its health check
+        run: |
+          docker run --detach --name integrations --publish 8787:8787 blasto-integrations:ci
+          test "$(docker exec integrations id -u)" != 0
+          for _ in $(seq 30); do
+            if curl --fail --silent http://127.0.0.1:8787/health | grep --fixed-strings '{"ok":true,"service":"blasto-integrations"}'; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs integrations
+          exit 1

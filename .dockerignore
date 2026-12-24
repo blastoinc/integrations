@@ -1,0 +1,5 @@
+# Send only what the image needs. The program is compiled inside the build.
+*
+!blasto/*.blasto
+!src/bridge.mjs
+!src/server.mjs

@@ -1,0 +1,84 @@
+import { Decision, ignore, reject, submit } from "./intake.blasto";
+import { isObject, read, readAny, readEach } from "./json.blasto";
+import { kindFromLabels, severityFromLabels, severityOr } from "./severity.blasto";
+import { firstOf, section, sections } from "./text.blasto";
+
+/// Name the payload fields this adapter reads.
+export function linearFields(): string {
+    return "/type /action /data/identifier /data/id /data/state/type /data/priority /data/description /data/team/name "
+        + "/data/team/key /data/creatorId /data/title /data/project/name /url /data/url /createdAt /data/state/name "
+        + "/data/labels/*/name /updatedFrom/title /updatedFrom/description /updatedFrom/priority /updatedFrom/labelIds";
+}
+
+/// Linear priorities are 1 urgent, 2 high, 3 medium and 4 low. Zero means none.
+export function linearSeverity(priority: string): string {
+    return match (priority) {
+        "1" => "critical",
+        "2" => "high",
+        "3" => "medium",
+        "4" => "low",
+        _ => "",
+    };
+}
+
+/// Labels choose the endpoint. Without a type label, urgent and high issues are bugs.
+export function linearKind(labels: string[], priority: string): string {
+    const kind = kindFromLabels(labels);
+    if (kind !== "") {
+        return kind;
+    }
+    return priority === "1" || priority === "2" ? "bug" : "feature_request";
+}
+
+/// Map one Linear Issue create or update.
+export function fromLinear(data: Map<string, string>): Decision {
+    const type_name = read(data, "/type");
+    const action = read(data, "/action");
+    if (type_name === "" || action === "") {
+        return reject(400, "invalid_payload");
+    }
+    if (type_name !== "Issue") {
+        return ignore("unsupported_event");
+    }
+    if (action !== "create" && action !== "update") {
+        return ignore("unsupported_action");
+    }
+    const id = readAny(data, ["/data/identifier", "/data/id"]);
+    if (!isObject(data, "/data") || id === "") {
+        return reject(400, "invalid_payload");
+    }
+    if (["completed", "canceled", "cancelled", "duplicate"].includes(read(data, "/data/state/type"))) {
+        return ignore("closed_issue");
+    }
+    // Moving a card or changing its owner is not a new report.
+    if (action === "update" && !["title", "description", "priority", "labelIds"].some(name => data.has("/updatedFrom/" + name))) {
+        return ignore("no_relevant_change");
+    }
+
+    const labels = readEach(data, "/data/labels", "name");
+    const priority = read(data, "/data/priority");
+    const body = read(data, "/data/description");
+    const team = readAny(data, ["/data/team/name", "/data/team/key"]);
+    const creator = read(data, "/data/creatorId");
+    const report = new Map<string, string>();
+    report.set("source", "linear");
+    report.set("event", "Issue." + action);
+    report.set("title", read(data, "/data/title"));
+    report.set("description", body);
+    report.set("severity", severityOr(firstOf([linearSeverity(priority), severityFromLabels(labels.items)]), "medium"));
+    report.set("service", firstOf([read(data, "/data/project/name"), team]));
+    report.set("source_id", id);
+    report.set("source_url", readAny(data, ["/url", "/data/url"]));
+    report.set("occurred_at", read(data, "/createdAt"));
+    report.set("user_id", creator === "" ? "" : "linear:" + creator);
+    report.set("dedup_key", "linear:" + firstOf([read(data, "/data/id"), id]));
+    const answers = sections(body);
+    report.set("repro_steps", section(answers, ["reproduction steps", "steps to reproduce"]));
+    report.set("expected_behavior", section(answers, ["expected behavior", "expected behaviour", "desired outcome"]));
+    report.set("problem_statement", section(answers, ["problem statement", "problem"]));
+    report.set("acceptance_criteria", section(answers, ["acceptance criteria"]));
+    report.set("attributes.team", team);
+    report.set("attributes.state", read(data, "/data/state/name"));
+    report.set("attributes.labels", labels.items.join(", "));
+    return submit(linearKind(labels.items, priority), report);
+}

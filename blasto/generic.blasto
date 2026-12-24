@@ -1,0 +1,96 @@
+import { Decision, reject, submit } from "./intake.blasto";
+import { isObject, isPresent, read, readAny, readEach } from "./json.blasto";
+import { severityOr } from "./severity.blasto";
+import { firstOf } from "./text.blasto";
+
+/// Name the payload fields this adapter reads.
+export function genericFields(): string {
+    return "/type /kind /report_type /stack_trace /stacktrace /exception /exception_class /repro_steps /problem_statement "
+        + "/acceptance_criteria /desired_outcome /title /summary /commonAnnotations/summary /commonLabels/alertname "
+        + "/alerts/*/annotations/summary /alerts/*/labels/alertname /name /subject /message /text /service /service_name "
+        + "/app /commonLabels/service /commonLabels/job /host /id /incident_id /alert_id /event_id /status /state "
+        + "/dedup_key /dedupKey /dedupe_key /deduplication_key /fingerprint /groupKey /incident_key /alert_key /source "
+        + "/event /event_type /description /details /body /commonAnnotations/description "
+        + "/alerts/*/annotations/description /severity /severity_hint /priority /level /commonLabels/severity "
+        + "/alerts/*/labels/severity /urgency /environment /env /commonLabels/environment /commonLabels/env /repo "
+        + "/repository /route /source_url /url /link /externalURL /occurred_at /timestamp /alerts/*/startsAt "
+        + "/exception/type /stack /steps_to_reproduce /expected_behavior /target_module "
+        + "/acceptance_criteria/* /repro_steps/* /steps_to_reproduce/*";
+}
+
+/// Choose the kind from the type field. Without one, look for fields only one kind has.
+export function genericKind(data: Map<string, string>): string {
+    const named = readAny(data, ["/type", "/kind", "/report_type"]).toLowerCase().replaceAll("-", "_").replaceAll(" ", "_");
+    if (named !== "") {
+        return match (named) {
+            "alert" | "incident" | "event" => "alert",
+            "bug" | "bugs" | "bug_report" | "error" | "exception" => "bug",
+            "feature" | "feature_request" | "feature_requests" | "enhancement" | "idea" => "feature_request",
+            _ => "",
+        };
+    }
+    if (["/stack_trace", "/stacktrace", "/exception", "/exception_class", "/repro_steps", "/steps_to_reproduce"].some(name => isPresent(data, name))) {
+        return "bug";
+    }
+    if (["/problem_statement", "/acceptance_criteria", "/desired_outcome"].some(name => isPresent(data, name))) {
+        return "feature_request";
+    }
+    return "alert";
+}
+
+/// Read text, or a list of text as one line per item.
+export function readLines(data: Map<string, string>, pointer: string): string {
+    const lines = readEach(data, pointer, "");
+    return firstOf([read(data, pointer), lines.items.join("\n")]);
+}
+
+export function genericStatus(word: string): string {
+    return match (word.toLowerCase()) {
+        "resolved" | "ok" | "closed" | "recovered" | "normal" | "up" => "resolved",
+        "acknowledged" | "ack" => "acknowledged",
+        _ => "triggered",
+    };
+}
+
+/// Normalize a flat JSON payload or a Prometheus Alertmanager or Grafana group.
+export function fromGeneric(data: Map<string, string>): Decision {
+    if (!isObject(data, "")) {
+        return reject(400, "invalid_payload");
+    }
+    const kind = genericKind(data);
+    const title = readAny(data, ["/title", "/summary", "/commonAnnotations/summary", "/commonLabels/alertname",
+        "/alerts/0/annotations/summary", "/alerts/0/labels/alertname", "/name", "/subject", "/message", "/text"]);
+    const service = readAny(data, ["/service", "/service_name", "/app", "/commonLabels/service", "/commonLabels/job", "/host"]);
+    const id = readAny(data, ["/id", "/incident_id", "/alert_id", "/event_id"]);
+    const status = genericStatus(readAny(data, ["/status", "/state"]));
+    const key = readAny(data, ["/dedup_key", "/dedupKey", "/dedupe_key", "/deduplication_key", "/fingerprint", "/groupKey", "/incident_key", "/alert_key"]);
+    const source = firstOf([read(data, "/source"), "generic"]);
+    const report = new Map<string, string>();
+    report.set("source", source);
+    report.set("event", readAny(data, ["/event", "/event_type"]));
+    report.set("title", title);
+    report.set("description", readAny(data, ["/description", "/details", "/body", "/commonAnnotations/description",
+        "/alerts/0/annotations/description", "/message", "/text", "/problem_statement"]));
+    report.set("status", status);
+    report.set("severity", severityOr(readAny(data, ["/severity", "/severity_hint", "/priority", "/level", "/commonLabels/severity",
+        "/alerts/0/labels/severity", "/urgency"]), "medium"));
+    report.set("service", service);
+    report.set("app", read(data, "/app"));
+    report.set("environment", readAny(data, ["/environment", "/env", "/commonLabels/environment", "/commonLabels/env"]));
+    report.set("repo", readAny(data, ["/repo", "/repository"]));
+    report.set("route", read(data, "/route"));
+    report.set("incident_id", readAny(data, ["/incident_id", "/id"]));
+    report.set("source_id", id);
+    report.set("source_url", readAny(data, ["/source_url", "/url", "/link", "/externalURL"]));
+    report.set("occurred_at", readAny(data, ["/occurred_at", "/timestamp", "/alerts/0/startsAt"]));
+    // Two senders can use the same ID, so the key starts with the source.
+    report.set("dedup_key", source + ":" + firstOf([key, id, `${service}:${title}`.toLowerCase()]));
+    report.set("exception_class", readAny(data, ["/exception_class", "/exception/type", "/exception"]));
+    report.set("stack_trace", readAny(data, ["/stack_trace", "/stacktrace", "/stack"]));
+    report.set("repro_steps", firstOf([readLines(data, "/repro_steps"), readLines(data, "/steps_to_reproduce")]));
+    report.set("expected_behavior", readAny(data, ["/expected_behavior", "/desired_outcome"]));
+    report.set("problem_statement", read(data, "/problem_statement"));
+    report.set("acceptance_criteria", readLines(data, "/acceptance_criteria"));
+    report.set("target_module", read(data, "/target_module"));
+    return submit(kind, report);
+}

@@ -4,6 +4,8 @@ Send webhooks from GitHub, Slack, PagerDuty, Sentry, Linear or your own tools to
 
 The adapters are written in the [Blasto programming language](https://github.com/blastoinc/blasto) and compiled to WebAssembly. Run them on Cloudflare Workers or in Docker.
 
+For setup instructions and payload formats, see the [Blasto intake guide](https://blasto.dev/blasto/intake/) or its [Spanish edition](https://blasto.dev/es/blasto/intake/).
+
 ## Endpoints
 
 | Request | What it reads | Where it goes |
@@ -42,7 +44,7 @@ Both modes POST the same normalized JSON to `/api/intake/alerts`, `/api/intake/b
 | `BLASTO_INTAKE_TIMEOUT_MS` | How long to wait for the receiver. The default is `10000`. |
 | `PORT` | Docker and Node only. The default is `8787`. |
 
-Set a secret for each sender you use. An endpoint without one answers `503`, because anyone who finds it could otherwise send reports with your token.
+Set a secret for each sender you use. By default, an endpoint without a secret returns `503`. Enabling `ALLOW_UNSIGNED_WEBHOOKS` lets anyone who can reach that endpoint send reports with your token.
 
 ## Run on Cloudflare Workers
 

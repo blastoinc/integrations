@@ -1,16 +1,16 @@
 # syntax=docker/dockerfile:1
 # check=skip=FromPlatformFlagConstDisallowed
 
-# Blasto 0.7.0 ships a Linux x64 compiler. Its WebAssembly output runs on any platform.
+# Blasto 0.8.0 ships a Linux x64 compiler. Its WebAssembly output runs on any platform.
 FROM --platform=linux/amd64 rust:1.88.0-slim-bookworm@sha256:38bc5a86d998772d4aec2348656ed21438d20fcdce2795b56ca434cf21430d89 AS build
 WORKDIR /download
-ADD https://github.com/blastoinc/blasto/releases/download/v0.7.0/blasto-0.7.0-linux-x64.tar.gz ./
-ADD https://github.com/blastoinc/blasto/releases/download/v0.7.0/SHA256SUMS ./
+ADD https://github.com/blastoinc/blasto/releases/download/v0.8.0/blasto-0.8.0-linux-x64.tar.gz ./
+ADD https://github.com/blastoinc/blasto/releases/download/v0.8.0/SHA256SUMS ./
 # Check the published sum, then the sum pinned here, before unpacking anything.
-RUN grep --fixed-strings "  blasto-0.7.0-linux-x64.tar.gz" SHA256SUMS > archive.sha256 \
+RUN grep --fixed-strings "  blasto-0.8.0-linux-x64.tar.gz" SHA256SUMS > archive.sha256 \
     && sha256sum --check --strict archive.sha256 \
-    && echo "1ca8a7a9afa05469fb8f91125fc58b3922b23da6edd5c425700b66d4c4ebaa59  blasto-0.7.0-linux-x64.tar.gz" | sha256sum --check --strict \
-    && tar -xzf blasto-0.7.0-linux-x64.tar.gz -C /usr/local/bin blasto \
+    && echo "9d486d8cab8952cda69fd4617a9a60959adf794c836b388c3fc2ce67ff940a3a  blasto-0.8.0-linux-x64.tar.gz" | sha256sum --check --strict \
+    && tar -xzf blasto-0.8.0-linux-x64.tar.gz -C /usr/local/bin blasto \
     && rustup target add wasm32-wasip1
 WORKDIR /build
 COPY blasto/ blasto/

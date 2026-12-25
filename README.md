@@ -81,7 +81,7 @@ docker run --rm -p 8787:8787 --env-file .env blasto-integrations
 curl http://localhost:8787/health
 ```
 
-The build downloads Blasto 0.7.0, verifies its checksum, runs the tests and compiles the adapters. The container runs as a non-root user. Put it behind a proxy that provides HTTPS.
+The build downloads Blasto 0.8.0, verifies its checksum, runs the tests and compiles the adapters. The container runs as a non-root user. Put it behind a proxy that provides HTTPS.
 
 ## Connect a sender
 
@@ -147,6 +147,6 @@ Severity is always `critical`, `high`, `medium`, `low` or `info`. The [BlastoSpe
 
 ## Develop
 
-Install [Blasto 0.7.0](https://github.com/blastoinc/blasto/releases/tag/v0.7.0), Rust with the `wasm32-wasip1` target and Node 22. Follow the commands in [CLAUDE.md](CLAUDE.md#check-and-build).
+Install [Blasto 0.8.0](https://github.com/blastoinc/blasto/releases/tag/v0.8.0), Rust with the `wasm32-wasip1` target and Node 22. Follow the commands in [CLAUDE.md](CLAUDE.md#check-and-build).
 
 To publish the image, a maintainer pushes a tag such as `v1.0.0` or runs the **Docker image** workflow. It needs the repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`.

@@ -6,7 +6,7 @@
   "revision": 2,
   "purpose": "Turn webhooks from GitHub, Slack, PagerDuty, Sentry, Linear and generic senders into normalized intake requests for Blasto Core or a standalone receiver.",
   "runtime": [
-    "Blasto 0.7.0 (.blasto compiled to WASI)",
+    "Blasto 0.8.0 (.blasto compiled to WASI)",
     "Cloudflare Workers (WASI and HTTP host only)",
     "Node.js 22 in Docker (WASI and HTTP host only)"
   ],

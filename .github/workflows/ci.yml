@@ -24,8 +24,8 @@ jobs:
           python-version: "3.12"
       - name: Install Blasto
         env:
-          RELEASE: https://github.com/blastoinc/blasto/releases/download/v0.7.0
-          ARCHIVE: blasto-0.7.0-linux-x64.tar.gz
+          RELEASE: https://github.com/blastoinc/blasto/releases/download/v0.8.0
+          ARCHIVE: blasto-0.8.0-linux-x64.tar.gz
         run: |
           mkdir "$RUNNER_TEMP/blasto"
           cd "$RUNNER_TEMP/blasto"

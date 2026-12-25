@@ -9,7 +9,7 @@
 - Never say Blasto Node is free anywhere.
 - This repository is public. Never disclose internal architecture, secrets or private user data in files, logs, issues or pull requests.
 
-## Blasto 0.7.0 limits
+## Blasto 0.8.0 limits
 
 - A list or map holds 1,024 entries and one run gets 1,000,000 loop turns. Webhook payloads can pass both, so read them with `pick` and name only the fields you need. Add each new field to the adapter's `...Fields()` list or it reads as empty.
 - Reading `bytes[i]` copies all the bytes. Loop with `for (const code of bytes)`.
@@ -17,7 +17,7 @@
 
 ## Check and build
 
-Use Blasto 0.7.0 and Node 22. After changing any `.blasto` file, rebuild the program and its checksums, then commit them together.
+Use Blasto 0.8.0 and Node 22. After changing any `.blasto` file, rebuild the program and its checksums, then commit them together.
 
 ```sh
 blasto check blasto/main.blasto

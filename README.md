@@ -150,3 +150,7 @@ Severity is always `critical`, `high`, `medium`, `low` or `info`. The [BlastoSpe
 Install [Blasto 0.8.0](https://github.com/blastoinc/blasto/releases/tag/v0.8.0), Rust with the `wasm32-wasip1` target and Node 22. Follow the commands in [CLAUDE.md](CLAUDE.md#check-and-build).
 
 To publish the image, a maintainer pushes a tag such as `v1.0.0` or runs the **Docker image** workflow. It needs the repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`.
+
+## License
+
+Blasto Integrations uses the [MIT License](LICENSE).

@@ -28,6 +28,11 @@ Both modes POST the same normalized JSON to `/api/intake/alerts`, `/api/intake/b
 
 ## Settings
 
+Set only one destination and the signing secret for each sender you actually connect. A standalone receiver with one signed sender normally needs two variables (its URL and the sender secret); a Core destination needs three (Core URL, intake token and sender secret). Add a standalone receiver token only if your receiver requires authentication. Port and timeout already have defaults. Keep unsigned webhooks disabled.
+
+<details>
+<summary>Full environment variable reference</summary>
+
 | Variable | Purpose |
 | --- | --- |
 | `BLASTO_RECEIVER_URL` | Base URL for standalone mode. |
@@ -43,6 +48,8 @@ Both modes POST the same normalized JSON to `/api/intake/alerts`, `/api/intake/b
 | `ALLOW_UNSIGNED_WEBHOOKS` | Set to `true` to accept webhooks that have no secret configured. Use this only on a private network or for local tests. |
 | `BLASTO_INTAKE_TIMEOUT_MS` | How long to wait for the receiver. The default is `10000`. |
 | `PORT` | Docker and Node only. The default is `8787`. |
+
+</details>
 
 Set a secret for each sender you use. By default, an endpoint without a secret returns `503`. Enabling `ALLOW_UNSIGNED_WEBHOOKS` lets anyone who can reach that endpoint send reports with your token.
 

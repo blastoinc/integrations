@@ -1,13 +1,22 @@
 name: BlastoSpec coverage
 
 on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+
+concurrency:
+  group: blastospec-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
   blastospec-coverage:
+    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

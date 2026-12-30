@@ -6,7 +6,7 @@
 - Put logic tests in `blasto/main.blasto` and host tests in `tests/`. Use made-up payloads and dummy credentials.
 - Keep `spec/integrations.blastospec` valid and the `blastospec-coverage` CI green.
 - Never use em dashes in any file.
-- Never say Blasto Node is free anywhere.
+- Every Blasto product is free, including Blasto Node. Say so when cost comes up.
 - This repository is public. Never disclose internal architecture, secrets or private user data in files, logs, issues or pull requests.
 
 ## Blasto 0.8.0 limits
